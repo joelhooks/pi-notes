@@ -40,7 +40,9 @@ function stripFrontmatter() {
 }
 
 const projectRemarkPlugins = await Promise.all(loadBrainPipelinePluginSpecifiers(workspaceRoot(), "remarkPlugins").map(loadPlugin));
-export const remarkPlugins = [remarkFrontmatter, stripFrontmatter, remarkMermaidTldraw, ...projectRemarkPlugins];
+const remarkPlugins = [remarkFrontmatter, stripFrontmatter, remarkMermaidTldraw, ...projectRemarkPlugins];
+// Keep Mermaid fences literal in MDFX. The legacy adapter emits raw HTML using fence metadata.
+export const mdfxRemarkPlugins = [remarkFrontmatter, stripFrontmatter, ...projectRemarkPlugins];
 export const rehypePlugins = await Promise.all(loadBrainPipelinePluginSpecifiers(workspaceRoot(), "rehypePlugins").map(loadPlugin));
 
 /** @type {import('@sveltejs/kit').Config} */

@@ -1,10 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { Component } from "svelte";
 import { createServer, type ViteDevServer } from "vite";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { mdfxModuleImportPath } from "../brain-page";
 import { listBrainEntries, loadBrainReviewDocument, loadBrainReviewDocuments } from "./brain-docs";
 
 const valid = `# MDFX demo {#demo}
@@ -45,6 +46,22 @@ let server: ViteDevServer | undefined;
 let origin: string;
 const previousRoot = process.env.PI_NOTES_WORKSPACE_ROOT;
 
+async function startHost(workspace: string, cacheDir: string) {
+  process.env.PI_NOTES_WORKSPACE_ROOT = workspace;
+  const instance = await createServer({
+    cacheDir,
+    server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false },
+    optimizeDeps: { noDiscovery: true, include: [] },
+  });
+  try {
+    await instance.listen();
+  } catch (error) {
+    await instance.close();
+    throw error;
+  }
+  return { server: instance, origin: `http://127.0.0.1:${(instance.httpServer!.address() as AddressInfo).port}` };
+}
+
 beforeAll(async () => {
   // This workspace is outside pi-notes, with no MDFX dependency or node_modules.
   root = mkdtempSync(join(tmpdir(), "pi-notes-mdfx-"));
@@ -65,10 +82,7 @@ beforeAll(async () => {
   for (const [name, , source] of invalid) file(`${name}.mdfx`, `# Broken\n\n${source}\n`);
   file("all-errors.mdfx", `# Broken\n\n${invalid.map(([, , source]) => source).join("\n\n")}\n`);
 
-  process.env.PI_NOTES_WORKSPACE_ROOT = root;
-  server = await createServer({ cacheDir: join(root, ".vite"), server: { host: "127.0.0.1", port: 0, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true, include: [] } });
-  await server.listen();
-  origin = `http://127.0.0.1:${(server.httpServer!.address() as AddressInfo).port}`;
+  ({ server, origin } = await startHost(root, join(root, ".vite")));
 }, 30_000);
 
 afterAll(async () => {
@@ -78,10 +92,31 @@ afterAll(async () => {
   if (root) rmSync(root, { recursive: true, force: true });
 });
 
-async function renderPage(file: string) {
-  const { render } = await server!.ssrLoadModule("svelte/server") as typeof import("svelte/server");
-  const module = await server!.ssrLoadModule(`/@fs${join(root, ".brain", file)}`) as { default: Component };
-  return render(module.default).body.replace(/<!--[^]*?-->/g, "");
+async function renderModule(instance: ViteDevServer, filename: string, product?: string) {
+  const { render } = await instance.ssrLoadModule("svelte/server") as typeof import("svelte/server");
+  const module = await instance.ssrLoadModule(`/@fs${filename}`) as { default: Component };
+  const { brainProductContext } = await instance.ssrLoadModule("/src/lib/brain-page.ts") as typeof import("../brain-page");
+  return render(module.default, { context: new Map(product ? [[brainProductContext, () => product]] : []) }).body.replace(/<!--[^]*?-->/g, "");
+}
+
+function renderPage(file: string) {
+  return renderModule(server!, join(root, ".brain", file));
+}
+
+async function withWorkspace(create: (dir: string) => string, run: (host: Awaited<ReturnType<typeof startHost>>, workspace: string, dir: string) => Promise<void>) {
+  const dir = mkdtempSync(join(tmpdir(), "pi-notes-mdfx-case-"));
+  const previous = process.env.PI_NOTES_WORKSPACE_ROOT;
+  let host: Awaited<ReturnType<typeof startHost>> | undefined;
+  try {
+    const workspace = create(dir);
+    host = await startHost(workspace, join(dir, ".vite"));
+    await run(host, workspace, dir);
+  } finally {
+    await host?.server.close();
+    if (previous === undefined) delete process.env.PI_NOTES_WORKSPACE_ROOT;
+    else process.env.PI_NOTES_WORKSPACE_ROOT = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 describe("mixed Brain workspaces", () => {
@@ -124,10 +159,20 @@ describe("mixed Brain workspaces", () => {
   });
 
   test("serves the dynamic browser module with an import query", async () => {
-    const response = await fetch(`${origin}/@fs${join(root, ".brain/areas/demo.mdfx")}?import&t=1234567890000`);
+    const name = "A@b+c,d:e f";
+    const path = `.brain/areas/${name}.mdfx`;
+    writeFileSync(join(root, path), "# Browser file {#demo}\n");
+    expect((await fetch(`${origin}/notes/areas/${encodeURI(name)}`)).status).toBe(200);
+    const response = await fetch(`${origin}${mdfxModuleImportPath(root, path)}&t=1234567890000`);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toContain("javascript");
     expect(await response.text()).toContain('id="demo"');
+  });
+
+  test("a cross-page Ref uses the active product slug", async () => {
+    const file = join(root, ".brain/product-link.mdfx");
+    writeFileSync(file, '<Ref target="/areas/demo#demo" />\n');
+    expect(await renderModule(server!, file, "research")).toContain('href="/research/areas/demo#demo"');
   });
 
   test("shows the missing-component card for a registered tag without a renderer", async () => {
@@ -150,22 +195,81 @@ describe("mixed Brain workspaces", () => {
     expect([...html.matchAll(/data-diagnostic-code="([^"]+)"/g)].map((match) => match[1])).toEqual(invalid.map(([, code]) => code));
   });
 
-  test("reports a changed MDFX file on the Brain event stream", async () => {
-    const response = await fetch(`${origin}/api/events`, { signal: AbortSignal.timeout(3000) });
-    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  test("reports a changed MDFX file on the Brain event stream in an isolated workspace", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-notes-mdfx-events-"));
+    const previous = process.env.PI_NOTES_WORKSPACE_ROOT;
     try {
-      expect((await reader.read()).value).toContain("event: ready");
-      writeFileSync(join(root, ".brain", "event-test.mdfx"), "# An edited page\n");
-      let events = "";
-      while (!events.includes(".brain/event-test.mdfx")) {
-        const { done, value } = await reader.read();
-        if (done) throw new Error("Brain event stream ended before the edit arrived");
-        events += value;
+      process.env.PI_NOTES_WORKSPACE_ROOT = dir;
+      mkdirSync(join(dir, ".brain"));
+      const response = await fetch(`${origin}/api/events`, { signal: AbortSignal.timeout(3000) });
+      const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+      try {
+        expect((await reader.read()).value).toContain("event: ready");
+        writeFileSync(join(dir, ".brain", "event-test.mdfx"), "# An edited page\n");
+        let events = "";
+        while (!events.includes(".brain/event-test.mdfx")) {
+          const { done, value } = await reader.read();
+          if (done) throw new Error("Brain event stream ended before the edit arrived");
+          events += value;
+        }
+        expect(events).toContain("event: changed");
+      } finally {
+        await reader.cancel();
       }
-      expect(events).toContain("event: changed");
     } finally {
-      await reader.cancel();
+      process.env.PI_NOTES_WORKSPACE_ROOT = previous;
+      rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("preserves the braces and closing script tag in inline code and fenced code", async () => {
+    writeFileSync(join(root, ".brain", "literals.mdfx"), [
+      "# Examples", "", "Inline `brace {inline}`.", "", "```text", "{fenced} </script>", "```", "",
+      '```mermaid width="{notCode}"', 'flowchart LR', '  A["{x} </script>"]', "```", "",
+      "[Link](./%7Bencoded%7D) ![Image](./%7Bimage%7D.png)", "",
+    ].join("\n"));
+    const html = await renderPage("literals.mdfx");
+    expect(html).not.toContain("data-mdfx-diagnostics");
+    expect(html).toContain("brace {inline}");
+    expect(html).toContain("{fenced} &lt;/script");
+    expect(html).toContain("{x} &lt;/script");
+    expect(html).not.toContain("mermaid-diagram");
+    expect(html).toContain('href="./%7bencoded%7d"');
+    expect(html).toContain('src="./%7bimage%7d.png"');
+  });
+
+  test("does not treat a raw script as a component or ordinary HTML", async () => {
+    writeFileSync(join(root, ".brain", "script.mdfx"), legacy);
+    const html = await renderPage("script.mdfx");
+    expect(html).toContain('data-diagnostic-code="ForbiddenTag"');
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("<p>Computed by Svelte</p>");
+  });
+
+  test("invalidates the same module when a component is added, its schema changes, or it is removed", async () => {
+    const path = ".brain/live.mdfx";
+    const component = join(root, ".brain/components/Late.svelte");
+    const schema = join(root, ".brain/components/Late.schema.ts");
+    writeFileSync(join(root, path), '<Late label="Earlier" />\n');
+    const request = async () => (await fetch(`${origin}${mdfxModuleImportPath(root, path)}`)).text();
+    expect(await request()).toContain("UnknownTag");
+    writeFileSync(component, '<script>let { label } = $props();</script><strong>{label}</strong>');
+    await expect.poll(request).toContain("Late.svelte");
+    writeFileSync(schema, 'import { Schema } from "mdfx/schema"; export default Schema.Struct({ label: Schema.Literal("Earlier") });');
+    await expect.poll(request).toContain("Late.svelte");
+    writeFileSync(schema, 'import { Schema } from "mdfx/schema"; export default Schema.Struct({ label: Schema.Literal("Later") });');
+    await expect.poll(request).toContain("BadProps");
+    unlinkSync(component);
+    await expect.poll(request).toContain("UnknownTag");
+  }, 12_000);
+
+  test("preserves Shiki's special languages and keeps SVX's existing unknown-language behavior", async () => {
+    writeFileSync(join(root, ".brain/language.mdfx"), "```ansi\n\u001b[31mred\u001b[0m\n```\n");
+    const html = (await loadBrainReviewDocument(root, "language"))?.blocks[0]?.html;
+    expect(html).toContain("red");
+    expect(html).not.toContain("\u001b");
+    writeFileSync(join(root, ".brain/unknown-language.svx"), "```not-a-shiki-language\nexample\n```\n");
+    await expect(loadBrainReviewDocument(root, "unknown-language")).rejects.toThrow("not-a-shiki-language");
   });
 
   test("legacy SVX retains its Svelte script and expression", async () => {
@@ -173,5 +277,91 @@ describe("mixed Brain workspaces", () => {
     expect(html).toContain("<h1>Legacy</h1>");
     expect(html).toContain("Computed by Svelte");
     expect(html).not.toContain("data-mdfx-diagnostics");
+  });
+});
+
+describe("MDFX filesystem and config boundaries", () => {
+  test.each(["workspace", ".brain"])("renders through a symlinked %s", async (link) => {
+    await withWorkspace((dir) => {
+      const workspace = join(dir, "workspace");
+      if (link === "workspace") {
+        const actual = join(dir, "actual");
+        mkdirSync(join(actual, ".brain"), { recursive: true });
+        symlinkSync(actual, workspace, "dir");
+      } else {
+        mkdirSync(workspace);
+        mkdirSync(join(dir, "actual-brain"));
+        symlinkSync(join(dir, "actual-brain"), join(workspace, ".brain"), "dir");
+      }
+      writeFileSync(join(workspace, ".brain/page.mdfx"), "# Verified {#anchor}\n");
+      return workspace;
+    }, async ({ server, origin }, workspace) => {
+      const response = await fetch(`${origin}${mdfxModuleImportPath(workspace, ".brain/page.mdfx")}`);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain('id="anchor"');
+      expect(await renderModule(server, join(workspace, ".brain/page.mdfx"))).toContain('<h1 id="anchor">Verified</h1>');
+    });
+  });
+
+  test("a resolvable .mdfx outside .brain fails closed instead of compiling raw Svelte", async () => {
+    await withWorkspace((dir) => {
+      mkdirSync(join(dir, ".brain"));
+      writeFileSync(join(dir, "outside.mdfx"), legacy);
+      symlinkSync(join(dir, "outside.mdfx"), join(dir, ".brain/linked.mdfx"));
+      writeFileSync(join(dir, ".brain/legacy.svx"), legacy);
+      symlinkSync(join(dir, ".brain/legacy.svx"), join(dir, ".brain/misnamed.mdfx"));
+      return dir;
+    }, async ({ server, origin }, workspace) => {
+      const response = await fetch(`${origin}${mdfxModuleImportPath(workspace, "outside.mdfx")}`);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("NotBrainPage");
+      for (const file of ["outside.mdfx", ".brain/linked.mdfx", ".brain/misnamed.mdfx"]) {
+        const html = await renderModule(server, join(workspace, file));
+        expect(html).toContain('data-diagnostic-code="NotBrainPage"');
+        expect(html).not.toContain("Computed by Svelte");
+      }
+    });
+  });
+
+  test("no .brain lists no entries; a NUL entry is a 404", async () => {
+    await withWorkspace((dir) => dir, async ({ origin }, dir) => {
+      expect(listBrainEntries(dir)).toEqual([]);
+      expect(await loadBrainReviewDocuments(dir)).toEqual([]);
+      expect(await loadBrainReviewDocument(dir, "test\0entry")).toBeUndefined();
+      expect((await fetch(`${origin}/notes/test%00entry`)).status).toBe(404);
+    });
+  });
+
+  test("reads pipeline.config.js and shows the unsupported registry value", async () => {
+    await withWorkspace((dir) => {
+      mkdirSync(join(dir, ".brain"));
+      writeFileSync(join(dir, ".brain/pipeline.config.js"), 'export default { mdfxRegistry: "mdfx/other" };');
+      writeFileSync(join(dir, ".brain/page.mdfx"), "# Example\n");
+      return dir;
+    }, async ({ server }, workspace) => {
+      const html = await renderModule(server, join(workspace, ".brain/page.mdfx"));
+      expect(html).toContain('data-diagnostic-code="ConfigError"');
+      expect(html).toContain("Unsupported MDFX registry in .brain/pipeline.config.js: mdfx/other");
+    });
+  });
+
+  test.each([
+    ["bad default export", 'export default {};', "Must default-export a Schema from mdfx/schema"],
+    ["schema helper", 'export { schema as default } from "./helper";', "mdfx/schema"],
+  ])("shows the real config error for a %s", async (_case, schema, detail) => {
+    await withWorkspace((dir) => {
+      mkdirSync(join(dir, ".brain/components"), { recursive: true });
+      writeFileSync(join(dir, ".brain/components/Example.svelte"), "<p>Example</p>");
+      writeFileSync(join(dir, ".brain/components/Example.schema.ts"), schema);
+      writeFileSync(join(dir, ".brain/components/helper.ts"), 'import { Schema } from "mdfx/schema"; export const schema = Schema.Struct({});');
+      writeFileSync(join(dir, ".brain/page.mdfx"), "<Example />\n");
+      return dir;
+    }, async ({ server }, workspace) => {
+      const html = await renderModule(server, join(workspace, ".brain/page.mdfx"));
+      expect(html).toContain('data-diagnostic-code="ConfigError"');
+      expect(html).toContain("Example.schema.ts");
+      expect(html).toContain(detail);
+      if (_case === "schema helper") expect(html).toContain("helper.ts");
+    });
   });
 });

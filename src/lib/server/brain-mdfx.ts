@@ -1,18 +1,40 @@
-import { existsSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MdfxDiagnostics, mdfxRegistryFromSvelte, rehypeMdfxEscape, remarkMdfx } from "mdfx";
-import { ratStackMdfxRegistry } from "mdfx/rat-stack";
-import { Schema } from "mdfx/schema";
 import { mdsvex, type MdsvexOptions } from "mdsvex";
 import { parse, type AST } from "svelte/compiler";
 import { runnerImport, type Plugin } from "vite";
 import { defaultBrainComponentImports, loadBrainPipelineConfig, projectComponentImports, projectSvelteComponents } from "./brain-pipeline";
 
-type Registry = ReturnType<typeof mdfxRegistryFromSvelte>;
-type ComponentSpec = Parameters<typeof mdfxRegistryFromSvelte>[0][number];
+type MdfxModules = {
+  mdfx: typeof import("mdfx");
+  "mdfx/rat-stack": typeof import("mdfx/rat-stack");
+  "mdfx/schema": typeof import("mdfx/schema");
+};
+type Registry = ReturnType<MdfxModules["mdfx"]["mdfxRegistryFromSvelte"]>;
+type ComponentSpec = Parameters<MdfxModules["mdfx"]["mdfxRegistryFromSvelte"]>[0][number];
 type Pipeline = Pick<MdsvexOptions, "remarkPlugins" | "rehypePlugins">;
 type RemarkPlugin = NonNullable<MdsvexOptions["remarkPlugins"]>[number];
+
+function importMdfx<K extends keyof MdfxModules>(specifier: K): Promise<MdfxModules[K]> {
+  // Leave this unresolved in the Vite config bundle so an SVX-only host doesn't need a working MDFX install.
+  return import(specifier);
+}
+
+export function existingRealpath(path: string) {
+  try { return realpathSync(path); } catch { return undefined; }
+}
+
+function isWithin(dir: string, path: string) {
+  const subpath = relative(dir, path);
+  return subpath !== ".." && !subpath.startsWith(`..${sep}`) && !isAbsolute(subpath);
+}
+
+class MdfxPageError extends Error {
+  constructor(readonly code: "NotBrainPage" | "ConfigError" | "UnsafeProjection", message: string) {
+    super(message);
+  }
+}
 
 function schemaImports(): Plugin {
   return {
@@ -26,33 +48,86 @@ function schemaImports(): Plugin {
   };
 }
 
-async function loadRegistry(root: string, watch: (path: string) => void) {
-  const { mdfxRegistry } = loadBrainPipelineConfig(root);
-  if (mdfxRegistry !== undefined && mdfxRegistry !== "mdfx/rat-stack") {
-    throw new Error(`Unsupported MDFX registry in .brain/pipeline.config.ts: ${mdfxRegistry}`);
-  }
-  const packaged: Registry = mdfxRegistry === "mdfx/rat-stack" ? ratStackMdfxRegistry : {};
-  const local = await Promise.all(projectSvelteComponents(root)
+function fileStamp(path: string) {
+  const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+  return stat?.isFile() ? `${stat.mtimeNs}:${stat.ctimeNs}` : undefined;
+}
+
+function registrySnapshot(root: string) {
+  const { mdfxRegistry, configFile } = loadBrainPipelineConfig(root);
+  const components = projectSvelteComponents(root)
     .filter(({ name }) => /^[A-Z][A-Za-z0-9]*$/.test(name))
-    .map(async ({ name, file }): Promise<ComponentSpec | undefined> => {
-      const schemaFile = file.replace(/\.svelte$/, ".schema.ts");
-      if (!existsSync(schemaFile)) return Object.hasOwn(packaged, name) ? undefined : { name };
-      watch(schemaFile);
-      const { module, dependencies } = await runnerImport<{ default: ComponentSpec["props"] }>(schemaFile, {
+    .map(({ name, file }) => {
+      const schema = file.replace(/\.svelte$/, ".schema.ts");
+      const stamp = fileStamp(schema);
+      return { name, file, schema: stamp ? schema : undefined, stamp };
+    });
+  const key = JSON.stringify([mdfxRegistry, configFile, configFile && fileStamp(configFile), components]);
+  return { key, mdfxRegistry, configFile, components };
+}
+
+async function loadRegistry(root: string, snapshot: ReturnType<typeof registrySnapshot>, compiler: MdfxModules["mdfx"], dependencies: Set<string>) {
+  const { mdfxRegistry, configFile, components } = snapshot;
+  if (mdfxRegistry !== undefined && mdfxRegistry !== "mdfx/rat-stack") {
+    throw new MdfxPageError("ConfigError", `Unsupported MDFX registry in ${relative(root, configFile!)}: ${mdfxRegistry}`);
+  }
+  const packaged: Registry = mdfxRegistry === "mdfx/rat-stack" ? (await importMdfx("mdfx/rat-stack")).ratStackMdfxRegistry : {};
+  const local = await Promise.all(components.map(async ({ name, schema }): Promise<ComponentSpec | undefined> => {
+    if (!schema) return Object.hasOwn(packaged, name) ? undefined : { name };
+    dependencies.add(schema);
+    try {
+      const { Schema } = await importMdfx("mdfx/schema");
+      const loaded = await runnerImport<{ default: ComponentSpec["props"] }>(schema, {
         root,
         plugins: [schemaImports()],
       });
-      for (const path of dependencies) watch(path);
-      if (!Schema.isSchema(module.default)) throw new Error(`${relative(root, schemaFile)} must default-export a Schema from mdfx/schema`);
-      return { name, props: module.default };
-    }));
-  return { ...packaged, ...mdfxRegistryFromSvelte(local.filter((component) => component !== undefined)) };
+      for (const path of loaded.dependencies) dependencies.add(path);
+      if (!Schema.isSchema(loaded.module.default)) throw new Error("Must default-export a Schema from mdfx/schema");
+      return { name, props: loaded.module.default };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new MdfxPageError("ConfigError", `${relative(root, schema)}: ${message}`);
+    }
+  }));
+  return { ...packaged, ...compiler.mdfxRegistryFromSvelte(local.filter((component) => component !== undefined)) };
 }
 
-function* findComponents(node: unknown): Generator<AST.Component> {
+function* objects(node: unknown): Generator<Record<string, unknown>> {
   if (node === null || typeof node !== "object") return;
-  if ("type" in node && node.type === "Component") yield node as AST.Component;
-  for (const child of Object.values(node)) yield* findComponents(child);
+  if (!Array.isArray(node)) yield node as Record<string, unknown>;
+  for (const child of Object.values(node)) yield* objects(child);
+}
+
+function preserveEncodedBraceUrls() {
+  return (tree: unknown) => {
+    // mdsvex 0.12.7 runs its own transform_hast after the user rehype plugins. It decodes uppercase
+    // %7B/%7D in href/src into Svelte expressions. Lowercase escapes are equivalent URLs and survive it.
+    for (const { type, tagName, properties } of objects(tree)) {
+      if (type !== "element" || !properties || typeof properties !== "object") continue;
+      const key = tagName === "a" ? "href" : tagName === "img" ? "src" : undefined;
+      if (!key) continue;
+      const props = properties as Record<string, unknown>;
+      const url = props[key];
+      if (typeof url === "string") props[key] = url.replace(/%7[BD]/g, (escape) => escape.toLowerCase());
+    }
+  };
+}
+
+function* checkedComponents(code: string): Generator<AST.Component> {
+  const parsed = parse(code, { modern: true });
+  if (parsed.instance || parsed.module || parsed.css) {
+    throw new MdfxPageError("UnsafeProjection", "The Markdown renderer emitted a script or style. MDFX only allows static markup and registered components.");
+  }
+  const allowed = new Set(["Fragment", "Text", "RegularElement", "Comment", "Attribute", "Component"]);
+  for (const node of objects(parsed.fragment)) {
+    if (node.type === "RegularElement" && /^(?:script|style)$/i.test(String(node.name))) {
+      throw new MdfxPageError("UnsafeProjection", `The Markdown renderer emitted a ${String(node.name)} element.`);
+    }
+    if (typeof node.type === "string" && !allowed.has(node.type)) {
+      throw new MdfxPageError("UnsafeProjection", `The Markdown renderer emitted ${node.type}. MDFX only allows static markup and registered components.`);
+    }
+    if (node.type === "Component") yield node as unknown as AST.Component;
+  }
 }
 
 function bindMdfxComponents(code: string, registry: Registry, root: string) {
@@ -63,8 +138,8 @@ function bindMdfxComponents(code: string, registry: Registry, root: string) {
   } as Record<string, string>;
   const imports = new Map<string, string>();
   const unbound: AST.Component[] = [];
-  for (const node of findComponents(parse(code, { modern: true }).fragment)) {
-    if (!Object.hasOwn(registry, node.name)) throw new Error(`Unexpected unregistered component in MDFX output: ${node.name}`);
+  for (const node of checkedComponents(code)) {
+    if (!Object.hasOwn(registry, node.name)) throw new MdfxPageError("UnsafeProjection", `The Markdown renderer emitted unregistered component ${node.name}.`);
     if (Object.hasOwn(bindings, node.name)) imports.set(node.name, bindings[node.name]!);
     else {
       imports.set(node.name, "$lib/brain-components/MissingBrainComponent.svelte");
@@ -90,36 +165,82 @@ function diagnosticPage(source: string, diagnostics: readonly { sourcePath: stri
 }
 
 export function brainMdfxPipeline(root: string, pipeline: Pipeline): Plugin {
+  const brain = join(root, ".brain");
+  let cache: { key: string; dependencies: Set<string>; registry: Promise<Registry> } | undefined;
+  const loadedFiles = new Set<string>();
   return {
     name: "pi-notes-brain-mdfx-pipeline",
     enforce: "pre",
-    async transform(source, id) {
-      const [filename, query = ""] = id.split("?", 2);
-      if (!filename?.endsWith(".mdfx") || new URLSearchParams(query).has("raw")) return;
-      const sourcePath = relative(root, filename);
-      if (isAbsolute(sourcePath) || !sourcePath.startsWith(`.brain${sep}`)) return;
-      try {
-        const configPath = join(root, ".brain", "pipeline.config.ts");
-        if (existsSync(configPath)) this.addWatchFile(configPath);
-        const registry = await loadRegistry(root, (path) => this.addWatchFile(path));
-        // mdsvex types its option tuple as unified settings, but passes it to the plugin as-is.
-        const mdfxRemark = [remarkMdfx, { registry, emit: "svelte", sourcePath } satisfies Parameters<typeof remarkMdfx>[0]] as unknown as RemarkPlugin;
-        const { markup } = mdsvex({
-          extensions: [".mdfx"],
-          // MDFX reads and validates YAML itself; don't let mdsvex's older YAML parser run first.
-          frontmatter: { type: "yaml", marker: "-", parse: () => undefined },
-          remarkPlugins: [mdfxRemark, ...(pipeline.remarkPlugins ?? [])],
-          rehypePlugins: [...(pipeline.rehypePlugins ?? []), rehypeMdfxEscape],
-        });
-        const result = await markup?.({ content: source, filename });
-        if (!result) throw new Error("No output from MDFX preprocessor");
-        return { code: bindMdfxComponents(result.code, registry, root), map: null };
-      } catch (error) {
-        if (error instanceof MdfxDiagnostics) return { code: diagnosticPage(source, error.diagnostics), map: null };
-        // Workspace schema/renderer errors must not break the listing or turn into a Vite overlay on the page.
-        console.error(`pi-notes: could not render ${sourcePath}`, error);
-        return { code: diagnosticPage(source, [{ sourcePath, line: 1, column: 1, code: "RenderError", message: "Check the Document Host log for the rendering error." }]), map: null };
-      }
+    configureServer(server) {
+      // Vite doesn't know that adding a component affects pages with no import for it yet.
+      const locations = new Set([brain, existingRealpath(brain)].filter((path) => path !== undefined));
+      for (const path of locations) server.watcher.add(path);
+      server.watcher.on("all", (event, path) => {
+        if (!["add", "change", "unlink", "addDir", "unlinkDir"].includes(event)) return;
+        const affectsRegistry = Array.from(locations).some((dir) => isWithin(join(dir, "components"), path)
+          || (dirname(path) === dir && /^(?:pipeline|components)\.config\.[tj]s$/.test(basename(path))));
+        if (!affectsRegistry && !cache?.dependencies.has(path)) return;
+        cache = undefined;
+        const timestamp = Date.now();
+        for (const env of Object.values(server.environments)) {
+          for (const file of loadedFiles) {
+            for (const module of env.moduleGraph.getModulesByFile(file) ?? []) env.moduleGraph.invalidateModule(module, new Set(), timestamp, true);
+          }
+        }
+        if (loadedFiles.size) server.ws.send({ type: "full-reload" });
+      });
+    },
+    transform: {
+      order: "pre",
+      async handler(source, id) {
+        const [filename, query = ""] = id.split("?", 2);
+        if (!filename?.endsWith(".mdfx")) return;
+        const raw = new URLSearchParams(query).has("raw");
+        let sourcePath = relative(root, filename);
+        let compiler: MdfxModules["mdfx"] | undefined;
+        try {
+          const realBrain = existingRealpath(brain);
+          const realFile = existingRealpath(filename);
+          if (!realBrain || !realFile?.endsWith(".mdfx") || !isWithin(realBrain, realFile) || !statSync(realFile).isFile()) {
+            throw new MdfxPageError("NotBrainPage", "MDFX can only render files inside this workspace's .brain directory.");
+          }
+          if (raw) return; // Vite's explicit text import is data, never a Svelte compilation.
+          sourcePath = join(".brain", relative(realBrain, realFile));
+          loadedFiles.add(filename);
+          compiler = await importMdfx("mdfx");
+          const { remarkMdfx, rehypeMdfxEscape } = compiler;
+          const snapshot = registrySnapshot(root);
+          if (cache?.key !== snapshot.key) {
+            const dependencies = new Set<string>();
+            cache = { key: snapshot.key, dependencies, registry: loadRegistry(root, snapshot, compiler, dependencies) };
+          }
+          const { registry: pending, dependencies } = cache;
+          const registry = await pending;
+          for (const path of dependencies) this.addWatchFile(path);
+          if (snapshot.configFile) this.addWatchFile(snapshot.configFile);
+          // mdsvex types its option tuple as unified settings, but passes it to the plugin as-is.
+          const mdfxRemark = [remarkMdfx, { registry, emit: "svelte", sourcePath } satisfies Parameters<typeof remarkMdfx>[0]] as unknown as RemarkPlugin;
+          const { markup } = mdsvex({
+            extensions: [".mdfx"],
+            // mdsvex's Prism highlighter emits a Svelte {@html} expression, not static code markup.
+            highlight: false,
+            // MDFX reads and validates YAML itself; don't let mdsvex's older YAML parser run first.
+            frontmatter: { type: "yaml", marker: "-", parse: () => undefined },
+            remarkPlugins: [mdfxRemark, ...(pipeline.remarkPlugins ?? [])],
+            rehypePlugins: [...(pipeline.rehypePlugins ?? []), preserveEncodedBraceUrls, rehypeMdfxEscape],
+          });
+          const result = await markup?.({ content: source, filename });
+          if (!result) throw new Error("No output from MDFX preprocessor");
+          return { code: bindMdfxComponents(result.code, registry, root), map: null };
+        } catch (error) {
+          if (raw) throw error;
+          if (compiler && error instanceof compiler.MdfxDiagnostics) return { code: diagnosticPage(source, error.diagnostics), map: null };
+          if (!(error instanceof MdfxPageError)) console.error(`pi-notes: could not render ${sourcePath}`, error);
+          const code = error instanceof MdfxPageError ? error.code : "RenderError";
+          const message = error instanceof MdfxPageError ? error.message : "Check the Document Host log for the rendering error.";
+          return { code: diagnosticPage(code === "NotBrainPage" ? "" : source, [{ sourcePath, line: 1, column: 1, code, message }]), map: null };
+        }
+      },
     },
   };
 }

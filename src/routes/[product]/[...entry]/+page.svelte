@@ -377,7 +377,7 @@
                 if (event.key === "Enter" || event.key === " ") selectRenderedBlock(document, event);
               }}
             >
-              <BrainDocument entry={document.id} sourcePath={document.sourcePath} conflicts={document.conflictingSourcePaths} fallbackBlocks={document.blocks} />
+              <BrainDocument entry={document.id} product={data.product} sourcePath={document.sourcePath} conflicts={document.conflictingSourcePaths} fallbackBlocks={document.blocks} />
             </div>
           </article>
         {/each}

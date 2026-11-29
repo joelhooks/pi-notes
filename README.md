@@ -150,7 +150,7 @@ Allowed statuses: `active`, `queued`, `blocked`, `paused`, `done`, `archived`.
 
 `.svx` keeps the existing MDSvX pipeline. `.mdfx` checks the note before rendering: use registered PascalCase tags with quoted string props, Markdown children, and no Svelte scripts or expressions. Author MDFX in a trusted workspace; the compiler validates MDFX syntax, not arbitrary HTML.
 
-A Svelte file such as `.brain/components/StatusBadge.svelte` registers `<StatusBadge />`. Add a sibling `StatusBadge.schema.ts` to check its props. Default-export the schema and import `Schema` from `mdfx/schema`, not the workspace's own Effect. The Document Host resolves MDFX imports for schema files from its own install, so the workspace doesn't need to install MDFX. A local tag without a schema accepts string props; a same-name package tag keeps its package schema unless you supply a local schema.
+A Svelte file such as `.brain/components/StatusBadge.svelte` registers `<StatusBadge />`. Add a sibling `StatusBadge.schema.ts` to check its props. Default-export the schema and import `Schema` from `mdfx/schema`, not the workspace's own Effect. The Document Host resolves MDFX imports from its own install only when the importer is a `.schema.ts` file. Imports from a schema's helper files still resolve in the workspace. Put the `mdfx/schema` import in the schema file and pass `Schema` to a helper if needed. A local tag without a schema accepts string props; a same-name package tag keeps its package schema unless you supply a local schema.
 
 ```ts
 import { Schema } from "mdfx/schema";
@@ -158,7 +158,7 @@ import { Schema } from "mdfx/schema";
 export default Schema.Struct({ label: Schema.String });
 ```
 
-To opt into the rat-stack tag schemas, add the literal `mdfxRegistry` setting to `.brain/pipeline.config.ts`:
+To opt into the rat-stack tag schemas, add the literal `mdfxRegistry` setting to `.brain/pipeline.config.ts` (or `.brain/pipeline.config.js`):
 
 ```ts
 export default {
@@ -168,7 +168,9 @@ export default {
 
 This belongs with the Markdown pipeline because it changes what MDFX validates, not what Svelte components the workspace binds. `mdfx/rat-stack` is the only supported package registry. It includes `Ref` for links such as `<Ref target="#claim" />` to a block ending in `{#claim}`. A valid tag without a Svelte renderer shows a missing-component card in place; add a local component to render it.
 
-A diagnostics card means MDFX rejected the page. It shows the source and every diagnostic with its file, line, column, and code. Fix the source and reload the page. The index and other notes still work.
+Mermaid fences in `.mdfx` render as literal code; the legacy `.svx` diagram path is unchanged.
+
+A diagnostics card means MDFX could not render the page. It shows the source and every diagnostic with its file, line, column, and code. Fix the source and reload the page. The index and other notes still work.
 
 ## Data-Backed Brain Notes
 

@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { bundledLanguages, codeToHtml } from "shiki";
+import { bundledLanguages, codeToHtml, isSpecialLang } from "shiki";
 import { artifactStatus } from "./diagram-compiler";
 import { renderMermaidFigure } from "./mermaid/shared.js";
 import { brainPageExtensions, brainPageId, isBrainPage } from "../brain-page";
@@ -162,17 +162,18 @@ function renderExcalidrawPreview(root: string, diagramPath: string, warnings: st
   }
 }
 
-async function renderBlock(root: string, block: string, kind: ReviewBlock["kind"]) {
+async function renderBlock(root: string, block: string, kind: ReviewBlock["kind"], mdfx: boolean) {
   if (kind === "code") {
     const { code, lang, meta } = codeFence(block);
-    if (lang === "mermaid") return renderMermaidFigure(code, meta);
+    if (!mdfx && lang === "mermaid") return renderMermaidFigure(code, meta);
     const trimmedCode = code.trim();
     const isSinglePath = !trimmedCode.includes("\n") && !trimmedCode.includes(" ") && !trimmedCode.includes("*");
     const sourceExists = isSinglePath && existsSync(resolve(root, trimmedCode));
     const diagram = sourceExists && trimmedCode.endsWith(".diagram") ? renderDiagramSourcePreview(root, trimmedCode) : sourceExists && trimmedCode.endsWith(".excalidraw") ? renderExcalidrawPreview(root, trimmedCode) : undefined;
     if (diagram) return diagram;
     // Fence labels are author data, not a guarantee that Shiki ships a grammar.
-    return codeToHtml(code, { lang: Object.hasOwn(bundledLanguages, lang) ? lang : "text", theme: "catppuccin-mocha" });
+    const language = mdfx && !isSpecialLang(lang) && !Object.hasOwn(bundledLanguages, lang) ? "text" : lang;
+    return codeToHtml(code, { lang: language, theme: "catppuccin-mocha" });
   }
 
   if (kind === "heading") {
@@ -226,14 +227,14 @@ function splitReviewBlocks(source: string) {
   return blocks.filter(Boolean);
 }
 
-async function parseBlocks(root: string, docId: string, source: string): Promise<ReviewBlock[]> {
+async function parseBlocks(root: string, docId: string, source: string, mdfx: boolean): Promise<ReviewBlock[]> {
   return Promise.all(splitReviewBlocks(source).map(async (block, index) => {
     const kind = blockKind(block);
     return {
       id: `${docId}.block-${index + 1}`,
       kind,
       text: block,
-      html: await renderBlock(root, block, kind),
+      html: await renderBlock(root, block, kind, mdfx),
       hash: hash(block),
     };
   }));
@@ -290,7 +291,7 @@ async function loadBrainReviewDocumentFromFiles(root: string, files: string[]): 
     hash: hash(source),
     para,
     status: projectStatus(source, para),
-    blocks: conflicts ? [] : await parseBlocks(root, id, source),
+    blocks: conflicts ? [] : await parseBlocks(root, id, source, file.endsWith(".mdfx")),
     conflictingSourcePaths: conflicts,
   };
 }
@@ -314,7 +315,7 @@ export function listBrainEntries(root: string): BrainEntry[] {
 }
 
 export async function loadBrainReviewDocument(root: string, entry: string): Promise<ReviewDocument | undefined> {
-  if (entry.split("/").some((part) => !part || part === "." || part === ".." || part.includes("\\"))) return undefined;
+  if (entry.includes("\0") || entry.split("/").some((part) => !part || part === "." || part === ".." || part.includes("\\"))) return undefined;
   const files = brainPageExtensions.map((extension) => `${entry}${extension}`)
     .filter((file) => statSync(join(root, ".brain", file), { throwIfNoEntry: false })?.isFile());
   return files.length ? loadBrainReviewDocumentFromFiles(root, files) : undefined;

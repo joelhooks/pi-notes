@@ -6,6 +6,7 @@ export type BrainPipelineConfig = {
   remarkPlugins?: string[];
   rehypePlugins?: string[];
   mdfxRegistry?: string;
+  configFile?: string;
 };
 
 export const defaultBrainComponentImports: Record<string, string> = {
@@ -48,7 +49,10 @@ export function loadBrainPipelineConfig(root = workspaceRoot()): BrainPipelineCo
     if (!existsSync(path)) continue;
     const source = readFileSync(path, "utf8");
     const config = parseConfigObject(source);
-    if (name === "pipeline.config.ts") config.mdfxRegistry = source.match(/(?:^|[,{])\s*mdfxRegistry\s*:\s*(["'])([^"']+)\1/m)?.[2];
+    config.configFile = path;
+    if (name === "pipeline.config.ts" || name === "pipeline.config.js") {
+      config.mdfxRegistry = source.match(/(?:^|[,{])\s*mdfxRegistry\s*:\s*(["'])([^"']+)\1/m)?.[2];
+    }
     return config;
   }
   return {};

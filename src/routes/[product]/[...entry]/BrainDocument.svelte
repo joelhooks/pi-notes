@@ -1,19 +1,23 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { setContext, tick } from "svelte";
   import type { Component } from "svelte";
+  import { brainProductContext, mdfxModuleImportPath } from "$lib/brain-page";
 
   type FallbackBlock = { id: string; kind: string; text: string; html: string; hash: string };
-  type Props = { entry: string; sourcePath: string; conflicts?: string[]; fallbackBlocks?: FallbackBlock[] };
+  type Props = { entry: string; product: string; sourcePath: string; conflicts?: string[]; fallbackBlocks?: FallbackBlock[] };
   type BrainModule = { default: Component };
 
-  let { entry, sourcePath, conflicts, fallbackBlocks = [] }: Props = $props();
+  let { entry, product, sourcePath, conflicts, fallbackBlocks = [] }: Props = $props();
+  setContext(brainProductContext, () => product);
 
   const workspaceRoot = import.meta.env.VITE_PI_NOTES_WORKSPACE_ROOT as string | undefined;
   let component = $state<Component | null>(null);
   let error = $state<string | null>(null);
 
   const isMdfx = $derived(sourcePath.endsWith(".mdfx"));
-  const importPath = $derived(`/@fs${`${workspaceRoot || ""}/${sourcePath}`.split("/").map(encodeURIComponent).join("/")}${isMdfx ? "?import" : ""}`);
+  const importPath = $derived(isMdfx
+    ? mdfxModuleImportPath(workspaceRoot || "", sourcePath)
+    : `/@fs${workspaceRoot || ""}/.brain/${entry}.svx`);
 
   let host = $state<HTMLElement>();
 
