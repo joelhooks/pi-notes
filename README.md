@@ -150,7 +150,7 @@ Allowed statuses: `active`, `queued`, `blocked`, `paused`, `done`, `archived`.
 
 `.svx` keeps the existing MDSvX pipeline. `.mdfx` checks the note before rendering: use registered PascalCase tags with quoted string props, Markdown children, and no Svelte scripts or expressions. Author MDFX in a trusted workspace; the compiler validates MDFX syntax, not arbitrary HTML.
 
-A Svelte file such as `.brain/components/StatusBadge.svelte` registers `<StatusBadge />`. Add a sibling `StatusBadge.schema.ts` to check its props. Default-export the schema and import `Schema` from `mdfx/schema`, not the workspace's own Effect. The Document Host resolves MDFX imports from its own install only when the importer is a `.schema.ts` file. Imports from a schema's helper files still resolve in the workspace. Put the `mdfx/schema` import in the schema file and pass `Schema` to a helper if needed. A local tag without a schema accepts string props; a same-name package tag keeps its package schema unless you supply a local schema.
+A Svelte file such as `.brain/components/StatusBadge.svelte` registers `<StatusBadge />`. Add a sibling `StatusBadge.schema.ts` to check its props. Default-export the schema and import `Schema` from `mdfx/schema`, not the workspace's own Effect. The Document Host resolves MDFX imports from its own install only when the importer is a `.schema.ts` file. Schema helpers can be `.ts` or `.js` files under `.brain/components/` or `.brain/data/`. Their imports still resolve in the workspace. Put the `mdfx/schema` import in the schema file and pass `Schema` to a helper if needed. A local tag without a schema accepts string props; a same-name package tag keeps its package schema unless you supply a local schema.
 
 ```ts
 import { Schema } from "mdfx/schema";
@@ -168,7 +168,7 @@ export default {
 
 This belongs with the Markdown pipeline because it changes what MDFX validates, not what Svelte components the workspace binds. `mdfx/rat-stack` is the only supported package registry. It includes `Ref` for links such as `<Ref target="#claim" />` to a block ending in `{#claim}`. A valid tag without a Svelte renderer shows a missing-component card in place; add a local component to render it.
 
-Mermaid fences in `.mdfx` render as literal code; the legacy `.svx` diagram path is unchanged.
+The MDFX validator rejects braces in Markdown link titles and image alt text; use plain wording there. Code in the rendered `.mdfx` document has no syntax highlighting. Mermaid fences render as literal code; the legacy `.svx` diagram path is unchanged.
 
 A diagnostics card means MDFX could not render the page. It shows the source and every diagnostic with its file, line, column, and code. Fix the source and reload the page. The index and other notes still work.
 
@@ -215,7 +215,7 @@ The Brain checker accepts:
 ```txt
 .brain/**/*.{svx,mdfx}
 .brain/data/**
-.brain/components/**/*.{svelte,schema.ts}
+.brain/components/**/*.{svelte,ts,js}
 .brain/*.config.ts
 .brain/*.config.js
 ```

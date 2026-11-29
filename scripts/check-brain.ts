@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { brainPageExtensions, isBrainPage } from "../src/lib/brain-page";
+import { brainPageExtensions, isBrainComponentFile, isBrainPage } from "../src/lib/brain-page";
 
 const root = process.cwd();
 const brainDir = join(root, ".brain");
@@ -19,7 +19,7 @@ function isAllowedBrainFile(path: string) {
   if (path.split("/").at(-1) === ".DS_Store") return true;
   if (isBrainPage(path)) return true;
   if (path.startsWith(".brain/data/")) return true;
-  if (path.startsWith(".brain/components/") && (path.endsWith(".svelte") || path.endsWith(".schema.ts"))) return true;
+  if (isBrainComponentFile(path)) return true;
   if (/^\.brain\/[^/]+\.config\.[tj]s$/.test(path)) return true;
   return false;
 }

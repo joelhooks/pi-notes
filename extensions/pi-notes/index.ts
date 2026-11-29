@@ -6,7 +6,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { findFreePort } from "./free-port";
-import { brainPageExtensions, isBrainPage } from "../../src/lib/brain-page";
+import { brainPageExtensions, isBrainComponentFile, isBrainPage } from "../../src/lib/brain-page";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -86,7 +86,7 @@ function walkFiles(dir: string): string[] {
 function isAllowedBrainFile(path: string) {
   if (isBrainPage(path)) return true;
   if (path.startsWith(".brain/data/")) return true;
-  if (path.startsWith(".brain/components/") && (path.endsWith(".svelte") || path.endsWith(".schema.ts"))) return true;
+  if (isBrainComponentFile(path)) return true;
   if (/^\.brain\/[^/]+\.config\.[tj]s$/.test(path)) return true;
   return false;
 }

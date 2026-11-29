@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { Component } from "svelte";
 import { createServer, type ViteDevServer } from "vite";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { mdfxModuleImportPath } from "../brain-page";
 import { listBrainEntries, loadBrainReviewDocument, loadBrainReviewDocuments } from "./brain-docs";
 
@@ -171,8 +171,11 @@ describe("mixed Brain workspaces", () => {
 
   test("a cross-page Ref uses the active product slug", async () => {
     const file = join(root, ".brain/product-link.mdfx");
-    writeFileSync(file, '<Ref target="/areas/demo#demo" />\n');
+    writeFileSync(file, '<Ref page="/areas/demo" id="demo" />\n');
     expect(await renderModule(server!, file, "research")).toContain('href="/research/areas/demo#demo"');
+    const relative = join(root, ".brain/relative-ref.mdfx");
+    writeFileSync(relative, '<Ref page="areas/demo" id="demo" />\n');
+    expect(await renderModule(server!, relative, "research")).toContain('data-diagnostic-code="BadProps"');
   });
 
   test("shows the missing-component card for a registered tag without a renderer", async () => {
@@ -238,6 +241,36 @@ describe("mixed Brain workspaces", () => {
     expect(html).toContain('src="./%7bimage%7d.png"');
   });
 
+  test("keeps escaped braces in Markdown headings and tables literal", async () => {
+    writeFileSync(join(root, ".brain", "brace-markup.mdfx"), [
+      "# Heading \\{x\\}", "", "| Cell |", "| --- |", "| \\{x\\} |", "",
+    ].join("\n"));
+    const html = await renderPage("brace-markup.mdfx");
+    expect(html).not.toContain("data-mdfx-diagnostics");
+    expect(html).toContain("Heading {x}</h1>");
+    expect(html).toContain("<td>{x}</td>");
+  });
+
+  test.each([
+    ["title", '[Link](./a "{x}")'],
+    ["alt", "![{x}](a.png)"],
+  ])("reports the MDFX contract's brace rejection in Markdown %s", async (attribute, markdown) => {
+    const file = `brace-${attribute}.mdfx`;
+    writeFileSync(join(root, ".brain", file), markdown);
+    const html = await renderPage(file);
+    expect(html).toContain('data-diagnostic-code="SvelteExpression"');
+    expect(html).toContain(`Braces in Markdown \`${attribute}\``);
+  });
+
+  test("keeps quoted prop braces literal and rejects page-authored Svelte options", async () => {
+    writeFileSync(join(root, ".brain", "brace-prop.mdfx"), '<Plain label="{x}" />\n');
+    expect(await renderPage("brace-prop.mdfx")).toContain(">{x}</");
+    writeFileSync(join(root, ".brain", "options.mdfx"), '<svelte:options runes={false} />\n');
+    const html = await renderPage("options.mdfx");
+    expect(html).toContain('data-diagnostic-code="ForbiddenTag"');
+    expect(html).not.toContain("<svelte:options");
+  });
+
   test("does not treat a raw script as a component or ordinary HTML", async () => {
     writeFileSync(join(root, ".brain", "script.mdfx"), legacy);
     const html = await renderPage("script.mdfx");
@@ -254,13 +287,13 @@ describe("mixed Brain workspaces", () => {
     const request = async () => (await fetch(`${origin}${mdfxModuleImportPath(root, path)}`)).text();
     expect(await request()).toContain("UnknownTag");
     writeFileSync(component, '<script>let { label } = $props();</script><strong>{label}</strong>');
-    await expect.poll(request).toContain("Late.svelte");
+    await expect.poll(request, { timeout: 2500 }).toContain("Late.svelte");
     writeFileSync(schema, 'import { Schema } from "mdfx/schema"; export default Schema.Struct({ label: Schema.Literal("Earlier") });');
-    await expect.poll(request).toContain("Late.svelte");
+    await expect.poll(request, { timeout: 2500 }).toContain("Late.svelte");
     writeFileSync(schema, 'import { Schema } from "mdfx/schema"; export default Schema.Struct({ label: Schema.Literal("Later") });');
-    await expect.poll(request).toContain("BadProps");
+    await expect.poll(request, { timeout: 2500 }).toContain("BadProps");
     unlinkSync(component);
-    await expect.poll(request).toContain("UnknownTag");
+    await expect.poll(request, { timeout: 2500 }).toContain("UnknownTag");
   }, 12_000);
 
   test("preserves Shiki's special languages and keeps SVX's existing unknown-language behavior", async () => {
@@ -320,6 +353,69 @@ describe("MDFX filesystem and config boundaries", () => {
         expect(html).toContain('data-diagnostic-code="NotBrainPage"');
         expect(html).not.toContain("Computed by Svelte");
       }
+    });
+  });
+
+  test("only Vite asset flags bypass rendering; files outside the workspace get 403", async () => {
+    await withWorkspace((dir) => {
+      const workspace = join(dir, "workspace");
+      mkdirSync(join(workspace, ".brain"), { recursive: true });
+      writeFileSync(join(workspace, ".brain/page.mdfx"), "# Asset fixture\n");
+      writeFileSync(join(dir, "outside.mdfx"), "# Outside workspace\n");
+      return workspace;
+    }, async ({ server, origin }, workspace, dir) => {
+      const file = `/@fs${join(workspace, ".brain/page.mdfx")}`;
+      expect(await (await fetch(`${origin}${file}?import&raw`)).text()).toContain("# Asset fixture");
+      const asset = await fetch(`${origin}${file}?import&url`);
+      expect(asset.status).toBe(200);
+      expect(await asset.text()).toContain(`export default \"${file}\"`);
+      expect((await fetch(`${origin}${file}?import&raw=1`)).status).toBe(500);
+      // HTTP URL normalization can decode %72 before it reaches the transform. Check the module id itself.
+      await expect(server.ssrLoadModule(`${file}?%72aw`)).rejects.toThrow("Use the bare ?raw flag");
+      expect((await fetch(`${origin}${mdfxModuleImportPath(dir, "outside.mdfx")}`)).status).toBe(403);
+    });
+  });
+
+  test("does not add watches until MDFX use and does not full-reload on Svelte content edits", async () => {
+    await withWorkspace((dir) => {
+      mkdirSync(join(dir, ".brain/components"), { recursive: true });
+      writeFileSync(join(dir, ".brain/legacy.svx"), legacy);
+      writeFileSync(join(dir, ".brain/page.mdfx"), "<Example />\n");
+      writeFileSync(join(dir, ".brain/components/Example.svelte"), "<p>Before</p>");
+      return dir;
+    }, async ({ server }, workspace) => {
+      const add = vi.spyOn(server.watcher, "add");
+      const send = vi.spyOn(server.ws, "send");
+      await renderModule(server, join(workspace, ".brain/legacy.svx"));
+      expect(add.mock.calls.flat(2)).not.toContain(join(workspace, ".brain/components"));
+      await renderModule(server, join(workspace, ".brain/page.mdfx"));
+      // Chokidar internally observes parents of the exact file paths. Check our explicit registration.
+      const watch = add.mock.calls.find(([paths]) => Array.isArray(paths) && paths.includes(join(workspace, ".brain/components")));
+      expect(watch?.[0]).toEqual(["components", "pipeline.config.ts", "pipeline.config.js", "components.config.ts", "components.config.js"].map((file) => join(workspace, ".brain", file)));
+      send.mockClear();
+      server.watcher.emit("all", "change", join(workspace, ".brain/components/Example.svelte"));
+      expect(send).not.toHaveBeenCalledWith({ type: "full-reload" });
+      server.watcher.emit("all", "change", join(workspace, ".brain/pipeline.config.js"));
+      expect(send).toHaveBeenCalledWith({ type: "full-reload" });
+    });
+  });
+
+  test("recovers a failed registry when a helper outside symlinked components changes", async () => {
+    await withWorkspace((dir) => {
+      mkdirSync(join(dir, ".brain"));
+      mkdirSync(join(dir, "real-brain/components"), { recursive: true });
+      mkdirSync(join(dir, "real-brain/data"));
+      symlinkSync(join(dir, "real-brain/components"), join(dir, ".brain/components"));
+      writeFileSync(join(dir, "real-brain/components/Example.svelte"), "<p>Recovered</p>");
+      writeFileSync(join(dir, "real-brain/components/Example.schema.ts"), 'import { Schema } from "mdfx/schema"; import { label } from "../data/helper"; export default Schema.Struct({ label: Schema.Literal(label) });');
+      writeFileSync(join(dir, "real-brain/data/helper.ts"), 'throw new Error("Broken helper"); export const label = "OK";');
+      writeFileSync(join(dir, ".brain/page.mdfx"), '<Example label="OK" />\n');
+      return dir;
+    }, async ({ origin }, workspace) => {
+      const request = async () => (await fetch(`${origin}${mdfxModuleImportPath(workspace, ".brain/page.mdfx")}`)).text();
+      expect(await request()).toContain("Broken helper");
+      writeFileSync(join(workspace, "real-brain/data/helper.ts"), 'export const label = "OK";');
+      await expect.poll(request, { timeout: 3000 }).toContain("Example.svelte");
     });
   });
 

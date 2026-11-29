@@ -1,6 +1,10 @@
-export const brainProductContext = Symbol("pi-notes:brain-product");
+export const brainProductContext = Symbol.for("pi-notes:brain-product");
 
 export const brainPageExtensions = [".mdfx", ".svx"] as const;
+
+export function isBrainComponentFile(path: string): boolean {
+  return path.startsWith(".brain/components/") && /\.(?:svelte|ts|js)$/.test(path);
+}
 
 export function isBrainPage(path: string) {
   return brainPageExtensions.some((extension) => path.endsWith(extension));

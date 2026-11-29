@@ -4,6 +4,7 @@
   import { brainProductContext } from "$lib/brain-page";
 
   let { target, page, id }: { target?: string; page?: string; id?: string } = $props();
+  // Match the packaged Ref schema: a page must start with `/` to become a link.
   const reference = $derived(target ?? (page && id ? `${page}#${id}` : ""));
   const getProduct = getContext<(() => string) | undefined>(brainProductContext);
   const product = $derived(getProduct?.());

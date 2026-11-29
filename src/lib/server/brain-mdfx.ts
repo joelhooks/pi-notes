@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mdsvex, type MdsvexOptions } from "mdsvex";
 import { parse, type AST } from "svelte/compiler";
-import { runnerImport, type Plugin } from "vite";
+import { runnerImport, type Plugin, type ViteDevServer } from "vite";
 import { defaultBrainComponentImports, loadBrainPipelineConfig, projectComponentImports, projectSvelteComponents } from "./brain-pipeline";
 
 type MdfxModules = {
@@ -36,10 +36,26 @@ class MdfxPageError extends Error {
   }
 }
 
-function schemaImports(): Plugin {
+// For an unlink (or a file that doesn't exist yet), resolve the closest existing parent.
+function watchPath(path: string): string {
+  const actual = existingRealpath(path);
+  const parent = dirname(path);
+  return actual ?? (parent === path ? path : join(watchPath(parent), basename(path)));
+}
+
+// Match Vite's asset loader, not URLSearchParams' broader interpretation of a flag.
+const rawRE = /(\?|&)raw(?:&|$)/;
+const urlRE = /(\?|&)url(?:&|$)/;
+
+function schemaImports(watchFile: (path: string) => void): Plugin {
   return {
     name: "pi-notes-mdfx-schema-imports",
     enforce: "pre",
+    load(id) {
+      // runnerImport only returns dependencies on success. Collect loaded files before evaluation.
+      const file = id.split("?", 1)[0]!;
+      if (isAbsolute(file) && existingRealpath(file)) watchFile(file);
+    },
     resolveId(source, importer) {
       if (!importer?.endsWith(".schema.ts") || (source !== "mdfx" && !source.startsWith("mdfx/"))) return;
       // Keep the host's package instance (and its Effect copy) even when the workspace has no node_modules.
@@ -66,7 +82,7 @@ function registrySnapshot(root: string) {
   return { key, mdfxRegistry, configFile, components };
 }
 
-async function loadRegistry(root: string, snapshot: ReturnType<typeof registrySnapshot>, compiler: MdfxModules["mdfx"], dependencies: Set<string>) {
+async function loadRegistry(root: string, snapshot: ReturnType<typeof registrySnapshot>, compiler: MdfxModules["mdfx"], watchFile: (file: string) => void) {
   const { mdfxRegistry, configFile, components } = snapshot;
   if (mdfxRegistry !== undefined && mdfxRegistry !== "mdfx/rat-stack") {
     throw new MdfxPageError("ConfigError", `Unsupported MDFX registry in ${relative(root, configFile!)}: ${mdfxRegistry}`);
@@ -74,14 +90,14 @@ async function loadRegistry(root: string, snapshot: ReturnType<typeof registrySn
   const packaged: Registry = mdfxRegistry === "mdfx/rat-stack" ? (await importMdfx("mdfx/rat-stack")).ratStackMdfxRegistry : {};
   const local = await Promise.all(components.map(async ({ name, schema }): Promise<ComponentSpec | undefined> => {
     if (!schema) return Object.hasOwn(packaged, name) ? undefined : { name };
-    dependencies.add(schema);
+    watchFile(schema);
     try {
       const { Schema } = await importMdfx("mdfx/schema");
       const loaded = await runnerImport<{ default: ComponentSpec["props"] }>(schema, {
         root,
-        plugins: [schemaImports()],
+        plugins: [schemaImports(watchFile)],
       });
-      for (const path of loaded.dependencies) dependencies.add(path);
+      for (const path of loaded.dependencies) watchFile(path);
       if (!Schema.isSchema(loaded.module.default)) throw new Error("Must default-export a Schema from mdfx/schema");
       return { name, props: loaded.module.default };
     } catch (error) {
@@ -115,8 +131,8 @@ function preserveEncodedBraceUrls() {
 
 function* checkedComponents(code: string): Generator<AST.Component> {
   const parsed = parse(code, { modern: true });
-  if (parsed.instance || parsed.module || parsed.css) {
-    throw new MdfxPageError("UnsafeProjection", "The Markdown renderer emitted a script or style. MDFX only allows static markup and registered components.");
+  if (parsed.instance || parsed.module || parsed.css || parsed.options) {
+    throw new MdfxPageError("UnsafeProjection", "The Markdown renderer emitted a script, style, or Svelte options. MDFX only allows static markup and registered components.");
   }
   const allowed = new Set(["Fragment", "Text", "RegularElement", "Comment", "Attribute", "Component"]);
   for (const node of objects(parsed.fragment)) {
@@ -166,36 +182,50 @@ function diagnosticPage(source: string, diagnostics: readonly { sourcePath: stri
 
 export function brainMdfxPipeline(root: string, pipeline: Pipeline): Plugin {
   const brain = join(root, ".brain");
-  let cache: { key: string; dependencies: Set<string>; registry: Promise<Registry> } | undefined;
+  let cache: { key: string; registry: Promise<Registry> } | undefined;
+  let dependencies = new Set<string>();
+  let server: ViteDevServer | undefined;
+  let watching = false;
   const loadedFiles = new Set<string>();
+
+  function watchRegistry() {
+    if (!server || watching) return;
+    watching = true;
+    const components = join(brain, "components");
+    const configs = ["pipeline", "components"].flatMap((name) => ["ts", "js"].map((ext) => join(brain, `${name}.config.${ext}`)));
+    server.watcher.add([components, ...configs].map(watchPath));
+    server.watcher.on("all", (event, path) => {
+      if (!["add", "change", "unlink", "addDir", "unlinkDir"].includes(event)) return;
+      const actual = watchPath(path);
+      const affectsRegistry = (isWithin(watchPath(components), actual) && (event !== "change" || actual.endsWith(".schema.ts")))
+        || configs.some((config) => watchPath(config) === actual)
+        || dependencies.has(actual) || dependencies.has(path);
+      if (!affectsRegistry) return;
+      cache = undefined;
+      const timestamp = Date.now();
+      for (const env of Object.values(server!.environments)) {
+        for (const file of loadedFiles) {
+          for (const module of env.moduleGraph.getModulesByFile(file) ?? []) env.moduleGraph.invalidateModule(module, new Set(), timestamp, true);
+        }
+      }
+      server!.ws.send({ type: "full-reload" });
+    });
+  }
+
   return {
     name: "pi-notes-brain-mdfx-pipeline",
     enforce: "pre",
-    configureServer(server) {
-      // Vite doesn't know that adding a component affects pages with no import for it yet.
-      const locations = new Set([brain, existingRealpath(brain)].filter((path) => path !== undefined));
-      for (const path of locations) server.watcher.add(path);
-      server.watcher.on("all", (event, path) => {
-        if (!["add", "change", "unlink", "addDir", "unlinkDir"].includes(event)) return;
-        const affectsRegistry = Array.from(locations).some((dir) => isWithin(join(dir, "components"), path)
-          || (dirname(path) === dir && /^(?:pipeline|components)\.config\.[tj]s$/.test(basename(path))));
-        if (!affectsRegistry && !cache?.dependencies.has(path)) return;
-        cache = undefined;
-        const timestamp = Date.now();
-        for (const env of Object.values(server.environments)) {
-          for (const file of loadedFiles) {
-            for (const module of env.moduleGraph.getModulesByFile(file) ?? []) env.moduleGraph.invalidateModule(module, new Set(), timestamp, true);
-          }
-        }
-        if (loadedFiles.size) server.ws.send({ type: "full-reload" });
-      });
-    },
+    configureServer(instance) { server = instance; },
     transform: {
       order: "pre",
       async handler(source, id) {
-        const [filename, query = ""] = id.split("?", 2);
-        if (!filename?.endsWith(".mdfx")) return;
-        const raw = new URLSearchParams(query).has("raw");
+        const queryStart = id.indexOf("?");
+        const filename = queryStart < 0 ? id : id.slice(0, queryStart);
+        if (!filename.endsWith(".mdfx")) return;
+        const query = queryStart < 0 ? "" : id.slice(queryStart);
+        const raw = rawRE.test(query);
+        if (!raw && new URLSearchParams(query).has("raw")) throw new Error("Use the bare ?raw flag for MDFX text imports.");
+        if (urlRE.test(query)) return; // Vite handles URL imports as assets, not Svelte.
         let sourcePath = relative(root, filename);
         let compiler: MdfxModules["mdfx"] | undefined;
         try {
@@ -207,17 +237,26 @@ export function brainMdfxPipeline(root: string, pipeline: Pipeline): Plugin {
           if (raw) return; // Vite's explicit text import is data, never a Svelte compilation.
           sourcePath = join(".brain", relative(realBrain, realFile));
           loadedFiles.add(filename);
+          watchRegistry();
           compiler = await importMdfx("mdfx");
           const { remarkMdfx, rehypeMdfxEscape } = compiler;
           const snapshot = registrySnapshot(root);
           if (cache?.key !== snapshot.key) {
-            const dependencies = new Set<string>();
-            cache = { key: snapshot.key, dependencies, registry: loadRegistry(root, snapshot, compiler, dependencies) };
+            const files = new Set<string>();
+            dependencies = files;
+            const registry = loadRegistry(root, snapshot, compiler, (path) => {
+              const actual = watchPath(path);
+              files.add(path);
+              files.add(actual);
+              server?.watcher.add(actual);
+            });
+            cache = { key: snapshot.key, registry };
           }
-          const { registry: pending, dependencies } = cache;
-          const registry = await pending;
-          for (const path of dependencies) this.addWatchFile(path);
-          if (snapshot.configFile) this.addWatchFile(snapshot.configFile);
+          const attempt = cache;
+          const registry = await attempt.registry.catch((error: unknown) => {
+            if (cache === attempt) cache = undefined;
+            throw error;
+          });
           // mdsvex types its option tuple as unified settings, but passes it to the plugin as-is.
           const mdfxRemark = [remarkMdfx, { registry, emit: "svelte", sourcePath } satisfies Parameters<typeof remarkMdfx>[0]] as unknown as RemarkPlugin;
           const { markup } = mdsvex({
