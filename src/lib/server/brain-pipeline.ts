@@ -5,6 +5,8 @@ export type BrainPipelineConfig = {
   components?: Record<string, string>;
   remarkPlugins?: string[];
   rehypePlugins?: string[];
+  mdfxRegistry?: string;
+  configFile?: string;
 };
 
 export const defaultBrainComponentImports: Record<string, string> = {
@@ -44,7 +46,14 @@ function parseConfigObject(source: string): BrainPipelineConfig {
 export function loadBrainPipelineConfig(root = workspaceRoot()): BrainPipelineConfig {
   for (const name of ["pipeline.config.ts", "pipeline.config.js", "components.config.ts", "components.config.js"]) {
     const path = join(root, ".brain", name);
-    if (existsSync(path)) return parseConfigObject(readFileSync(path, "utf8"));
+    if (!existsSync(path)) continue;
+    const source = readFileSync(path, "utf8");
+    const config = parseConfigObject(source);
+    config.configFile = path;
+    if (name === "pipeline.config.ts" || name === "pipeline.config.js") {
+      config.mdfxRegistry = source.match(/(?:^|[,{])\s*mdfxRegistry\s*:\s*(["'])([^"']+)\1/m)?.[2];
+    }
+    return config;
   }
   return {};
 }
@@ -52,9 +61,15 @@ export function loadBrainPipelineConfig(root = workspaceRoot()): BrainPipelineCo
 export function projectComponentImports(root = workspaceRoot()): Record<string, string> {
   const config = loadBrainPipelineConfig(root);
   const configured = Object.fromEntries(Object.entries(config.components ?? {}).map(([name, relativePath]) => [name, toFsImport(root, relativePath)]));
-  const componentsDir = join(root, ".brain", "components");
-  const scanned = existsSync(componentsDir) ? Object.fromEntries(listSvelteComponents(componentsDir).map((file) => [componentNameFromPath(componentsDir, file), `/@fs/${file}`])) : {};
+  const scanned = Object.fromEntries(projectSvelteComponents(root).map(({ name, file }) => [name, `/@fs/${file}`]));
   return { ...scanned, ...configured };
+}
+
+export function projectSvelteComponents(root: string) {
+  const componentsDir = join(root, ".brain", "components");
+  return existsSync(componentsDir)
+    ? listSvelteComponents(componentsDir).map((file) => ({ name: componentNameFromPath(componentsDir, file), file }))
+    : [];
 }
 
 function listSvelteComponents(dir: string): string[] {

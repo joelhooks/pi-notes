@@ -29,7 +29,7 @@ When sorting Brain entries, prefer this filesystem shape:
   archives/inactive-or-superseded.svx
 ```
 
-Flat `.brain/*.svx` files are treated as **Projects** until deliberately sorted.
+The Document Host accepts `.mdfx` and `.svx`. Flat pages are treated as **Projects** until deliberately sorted (`index` is a Resource). Both suffixes share the same route ID, so don't keep both versions of a page.
 
 ## Knowledge rule: atomic linked notes
 
@@ -79,9 +79,11 @@ When reviewing pi-notes content:
 
 ## Component composition
 
-Brain MDSvX is compositional. Agents should treat `.brain/components` as a project component library and `.brain/data` as the machine contract for bulky, refreshable, or private facts.
+Brain pages are compositional. `.svx` keeps the legacy MDSvX pipeline. `.mdfx` checks tags and props and does not run Svelte expressions or scripts in the note. Agents should treat `.brain/components` as a project component library and `.brain/data` as the machine contract for bulky, refreshable, or private facts.
 
 When a note shape repeats, depends on structured data, or needs a review surface, build or improve a component instead of pasting large static markdown. Prefer shell/provider components that load data and focused child components that render summaries, lists, warnings, receipts, charts, or controls. Use explicit variants instead of boolean mode props. Every data-backed component should disclose source, schema, freshness, privacy scope, and side effects.
+
+For MDFX, `.brain/components/<Name>.svelte` registers `<Name />`. An optional sibling `<Name>.schema.ts` default-exports a props schema built with `import { Schema } from "mdfx/schema"`. Set `mdfxRegistry: "mdfx/rat-stack"` in `.brain/pipeline.config.ts` to opt into rat-stack tags. The registry checks the Markdown, so it belongs with pipeline settings rather than component bindings. A valid tag without a renderer gets a missing-component card. A rejected page shows its source and all diagnostic locations and codes; fix that file without changing the others.
 
 pi-notes ships the `brain-component-composition` skill plus `examples/brain-provider-variant-surface/` so Pi, Codex, and other skill-aware harnesses can apply this pattern consistently.
 

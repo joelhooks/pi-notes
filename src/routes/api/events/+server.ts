@@ -1,6 +1,7 @@
 import type { RequestHandler } from "@sveltejs/kit";
 import { existsSync, readFileSync, watch } from "node:fs";
 import { join } from "node:path";
+import { isBrainPage } from "$lib/brain-page";
 import { workspaceRoot } from "$lib/server/brain-pipeline";
 
 function sse(event: string, data: unknown) {
@@ -54,7 +55,7 @@ export const GET: RequestHandler = () => {
         ? watch(brainDir, { recursive: true }, (_event, filename) => {
             if (!filename) return;
             const file = String(filename);
-            if (!file.endsWith(".svx") && !file.endsWith(".json") && !file.endsWith(".jsonl") && !file.endsWith(".db")) return;
+            if (!isBrainPage(file) && !file.endsWith(".json") && !file.endsWith(".jsonl") && !file.endsWith(".db")) return;
             const path = join(".brain", file);
             send("changed", { path, ts: Date.now() });
             if (file === join("data", "support-review-events.jsonl")) send("support_review", { event: readLastLineJson(supportEventsPath), ts: Date.now() });

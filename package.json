@@ -90,6 +90,7 @@
     "layerchart": "^1.0.13",
     "lucide-svelte": "latest",
     "marked": "^18.0.3",
+    "mdfx": "git+https://github.com/joelhooks/mdfx.git#ade80a77fc9e074c9dc0a1a92b2b78dd76e882f7",
     "mdsvex": "latest",
     "playwright": "^1.61.0",
     "react": "^19.2.7",

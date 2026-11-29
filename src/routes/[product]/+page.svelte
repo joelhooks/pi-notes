@@ -44,7 +44,7 @@
     bridge?: { state?: string; url?: string; preferredUrl?: string; eventsUrl?: string; reviewBatchesUrl?: string; updatedAt?: string };
   }>({ connected: false });
 
-  const entries = $derived((data.entries ?? []) as Array<{ id: string; title: string; sourcePath: string; blockCount: number; para: string; status?: string }>);
+  const entries = $derived((data.entries ?? []) as Array<{ id: string; title: string; sourcePath: string; blockCount: number; para: string; status?: string; conflictingSourcePaths?: string[] }>);
   const paraSections = $derived(["Projects", "Areas", "Resources", "Archives"].map((name) => ({ name, entries: entries.filter((entry) => entry.para === name) })).filter((section) => section.entries.length > 0));
   const documents = $derived((data.documents ?? []) as Array<{ id: string; title: string; sourcePath: string; blocks: Array<{ id: string; kind: string; text: string; html: string; hash: string }> }>);
   const hasDocuments = $derived(documents.length > 0);
@@ -184,7 +184,7 @@
                 {#each section.entries as entry}
                   <a class="entry-card" href={`/${data.product}/${entry.id}`}>
                     <strong>{entry.title}</strong>
-                    <span>{entry.sourcePath} · {entry.blockCount} blocks {entry.status ? `· ${entry.status}` : ""}</span>
+                    <span>{entry.conflictingSourcePaths ? "Conflicting Brain files" : `${entry.sourcePath} · ${entry.blockCount} blocks`} {entry.status ? `· ${entry.status}` : ""}</span>
                   </a>
                 {/each}
               </section>

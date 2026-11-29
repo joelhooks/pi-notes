@@ -3,12 +3,16 @@ import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { defineConfig, type Plugin } from "vite";
+import { mdfxRemarkPlugins, rehypePlugins } from "./svelte.config.js";
+import { brainMdfxPipeline, existingRealpath } from "./src/lib/server/brain-mdfx";
 import { injectBrainComponentImports, workspaceRoot } from "./src/lib/server/brain-pipeline";
 import { mermaidTldrawPlugin } from "./src/lib/server/mermaid/vite-plugin";
 
 const port = Number(process.env.PI_NOTES_PORT ?? 4188);
 const packageRoot = dirname(fileURLToPath(import.meta.url));
 const hostNodeModules = resolve(packageRoot, "node_modules");
+const root = workspaceRoot();
+const brain = resolve(root, ".brain");
 
 // The pi extension spawns this dev server detached, and its exit handler never
 // runs when pi is SIGKILLed or the pty dies — which orphaned 87 vite servers
@@ -50,7 +54,14 @@ export default defineConfig({
   define: {
     "import.meta.env.VITE_PI_NOTES_WORKSPACE_ROOT": JSON.stringify(workspaceRoot()),
   },
-  plugins: [supervisorWatch(), brainMdsvexPipeline(), mermaidTldrawPlugin(workspaceRoot()), tailwindcss(), sveltekit()],
+  plugins: [
+    supervisorWatch(),
+    brainMdsvexPipeline(),
+    brainMdfxPipeline(root, { remarkPlugins: mdfxRemarkPlugins, rehypePlugins }),
+    mermaidTldrawPlugin(workspaceRoot()),
+    tailwindcss(),
+    sveltekit(),
+  ],
   resolve: {
     alias: {
       layerchart: resolve(hostNodeModules, "layerchart/dist/index.js"),
@@ -65,7 +76,8 @@ export default defineConfig({
     strictPort: true,
     allowedHosts: ["dark-wizard.tail7af24.ts.net"],
     fs: {
-      allow: [workspaceRoot()],
+      // A workspace or its .brain may be a symlink. Allow the selected Brain, not its parent.
+      allow: [...new Set([root, existingRealpath(root), existingRealpath(brain)].filter((path) => path !== undefined))],
     },
   },
 });

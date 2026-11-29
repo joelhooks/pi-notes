@@ -1,6 +1,6 @@
 ---
 name: brain-component-composition
-description: Design and maintain composable data-backed Brain MDSvX components for pi-notes. Use when creating or editing `.brain/**/*.svx`, `.brain/components`, `.brain/data`, pi-notes Document Host components, review surfaces, or notes that should render JSONL, SQLite, Postgres, remote data, or reusable web shapes.
+description: Design and maintain composable data-backed Brain MDFX and MDSvX components for pi-notes. Use when creating or editing `.brain/**/*.{svx,mdfx}`, `.brain/components`, `.brain/data`, pi-notes Document Host components, review surfaces, or notes that should render JSONL, SQLite, Postgres, remote data, or reusable web shapes.
 license: MIT
 ---
 
@@ -14,7 +14,7 @@ This adapts the useful parts of Vercel's composition patterns to Svelte, MDSvX, 
 
 - Treat `.brain/components` as a real project component library, not demo code.
 - When a Brain shape repeats or depends on structured data, make or improve a component.
-- Keep raw machine facts in `.brain/data` or a named data source. Keep `.svx` readable and sparse.
+- Keep raw machine facts in `.brain/data` or a named data source. Keep `.svx` and `.mdfx` pages readable and sparse.
 - Components should make the data easier for an agent to consume and a human to review. If the component hides provenance or schema, it is wrong.
 - Prefer components that can later flow into local review pages, static reports, emails, or product pages.
 
@@ -33,14 +33,15 @@ Project Brain wins for local facts. System Brain supplies broad operating patter
 
 1. Name the shape, for example `TriagePreflight`, `AttributionCharts`, `ReviewCard`, or `ValuePathReview`.
 2. Split the contract:
-   - `.svx`: durable prose, headings, links, short summaries, component invocation.
+   - `.svx` or `.mdfx`: durable prose, headings, links, short summaries, component invocation.
    - `.brain/data`: JSON, JSONL, SQLite snapshots, receipts, and stable machine records.
    - `.brain/components`: Svelte components that load, normalize, compose, and render.
    - data adapter: source path, query, API, schema, freshness, privacy, and provenance.
 3. Prefer a shell/provider component that owns data loading and normalization.
 4. Compose child components for focused views, summaries, controls, warnings, and receipts.
-5. Register top-level MDSvX components in `.brain/pipeline.config.ts` when the local pipeline requires explicit registration.
-6. Run `pi-notes brain check` after changes.
+5. For `.svx`, keep the existing MDSvX pipeline. For `.mdfx`, put the Svelte renderer at `.brain/components/<Name>.svelte` and use a standalone `<Name />` tag. Default-export the optional props schema from a sibling `<Name>.schema.ts` built with `import { Schema } from "mdfx/schema"`. With no schema, a local tag accepts string props.
+6. To validate rat-stack tags in MDFX, set `mdfxRegistry: "mdfx/rat-stack"` in `.brain/pipeline.config.ts`. This is a Markdown validation option, not a Svelte binding. A valid tag with no renderer shows a missing-component card.
+7. Run `pi-notes brain check` and open the changed page in the Document Host. An MDFX diagnostics card shows the source and all file, line, column, and code details. Fix them in the note; the index and other pages should still load.
 
 ## Pattern rules
 
