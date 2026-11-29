@@ -1,9 +1,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { codeToHtml } from "shiki";
+import { bundledLanguages, codeToHtml } from "shiki";
 import { artifactStatus } from "./diagram-compiler";
 import { renderMermaidFigure } from "./mermaid/shared.js";
+import { brainPageExtensions, brainPageId, isBrainPage } from "../brain-page";
 
 export type ReviewBlock = {
   id: string;
@@ -23,6 +24,7 @@ export type ReviewDocument = {
   para: "Projects" | "Areas" | "Resources" | "Archives";
   status?: BrainProjectStatus;
   blocks: ReviewBlock[];
+  conflictingSourcePaths?: string[];
 };
 
 export type BrainEntry = {
@@ -33,6 +35,7 @@ export type BrainEntry = {
   blockCount: number;
   para: ReviewDocument["para"];
   status?: BrainProjectStatus;
+  conflictingSourcePaths?: string[];
 };
 
 function hash(value: string) {
@@ -168,7 +171,8 @@ async function renderBlock(root: string, block: string, kind: ReviewBlock["kind"
     const sourceExists = isSinglePath && existsSync(resolve(root, trimmedCode));
     const diagram = sourceExists && trimmedCode.endsWith(".diagram") ? renderDiagramSourcePreview(root, trimmedCode) : sourceExists && trimmedCode.endsWith(".excalidraw") ? renderExcalidrawPreview(root, trimmedCode) : undefined;
     if (diagram) return diagram;
-    return codeToHtml(code, { lang, theme: "catppuccin-mocha" });
+    // Fence labels are author data, not a guarantee that Shiki ships a grammar.
+    return codeToHtml(code, { lang: Object.hasOwn(bundledLanguages, lang) ? lang : "text", theme: "catppuccin-mocha" });
   }
 
   if (kind === "heading") {
@@ -236,7 +240,7 @@ async function parseBlocks(root: string, docId: string, source: string): Promise
 }
 
 function paraFromFile(file: string): ReviewDocument["para"] {
-  if (file === "index.svx") return "Resources";
+  if (brainPageId(file) === "index") return "Resources";
   const [first] = file.split(/[\\/]/);
   if (first === "areas") return "Areas";
   if (first === "resources") return "Resources";
@@ -251,17 +255,34 @@ function listBrainFiles(dir: string, prefix = ""): string[] {
       const path = join(dir, entry);
       const relative = prefix ? join(prefix, entry) : entry;
       if (statSync(path).isDirectory()) return listBrainFiles(path, relative);
-      return entry.endsWith(".svx") ? [relative] : [];
+      return isBrainPage(entry) ? [relative] : [];
     })
     .sort((a, b) => a.localeCompare(b));
 }
 
-async function loadBrainReviewDocumentFromFile(root: string, file: string): Promise<ReviewDocument> {
+function groupBrainFiles(root: string) {
+  const groups = new Map<string, string[]>();
+  for (const file of listBrainFiles(join(root, ".brain"))) {
+    const id = brainPageId(file);
+    const siblings = groups.get(id);
+    if (siblings) siblings.push(file);
+    else groups.set(id, [file]);
+  }
+  return groups;
+}
+
+function conflictingSourcePaths(files: string[]) {
+  return files.length > 1 ? files.map((file) => join(".brain", file)) : undefined;
+}
+
+async function loadBrainReviewDocumentFromFiles(root: string, files: string[]): Promise<ReviewDocument> {
+  const file = files[0]!;
   const sourcePath = join(".brain", file);
   const fullPath = join(root, sourcePath);
   const source = readFileSync(fullPath, "utf8");
-  const id = file.replace(/\.svx$/, "");
+  const id = brainPageId(file);
   const para = paraFromFile(file);
+  const conflicts = conflictingSourcePaths(files);
   return {
     id,
     title: titleFromMarkdown(source, id),
@@ -269,17 +290,16 @@ async function loadBrainReviewDocumentFromFile(root: string, file: string): Prom
     hash: hash(source),
     para,
     status: projectStatus(source, para),
-    blocks: await parseBlocks(root, id, source),
+    blocks: conflicts ? [] : await parseBlocks(root, id, source),
+    conflictingSourcePaths: conflicts,
   };
 }
 
 export function listBrainEntries(root: string): BrainEntry[] {
-  const brainDir = join(root, ".brain");
-
-  return listBrainFiles(brainDir).map((file) => {
+  return Array.from(groupBrainFiles(root), ([id, files]) => {
+    const file = files[0]!;
     const sourcePath = join(".brain", file);
     const source = readFileSync(join(root, sourcePath), "utf8");
-    const id = file.replace(/\.svx$/, "");
     return {
       id,
       title: titleFromMarkdown(source, id),
@@ -288,21 +308,18 @@ export function listBrainEntries(root: string): BrainEntry[] {
       blockCount: splitReviewBlocks(source).length,
       para: paraFromFile(file),
       status: projectStatus(source, paraFromFile(file)),
+      conflictingSourcePaths: conflictingSourcePaths(files),
     };
   });
 }
 
 export async function loadBrainReviewDocument(root: string, entry: string): Promise<ReviewDocument | undefined> {
-  const brainDir = join(root, ".brain");
-  const file = `${entry}.svx`;
-  const fullPath = join(brainDir, file);
-  if (!existsSync(fullPath)) return undefined;
-  return loadBrainReviewDocumentFromFile(root, file);
+  if (entry.split("/").some((part) => !part || part === "." || part === ".." || part.includes("\\"))) return undefined;
+  const files = brainPageExtensions.map((extension) => `${entry}${extension}`)
+    .filter((file) => statSync(join(root, ".brain", file), { throwIfNoEntry: false })?.isFile());
+  return files.length ? loadBrainReviewDocumentFromFiles(root, files) : undefined;
 }
 
 export async function loadBrainReviewDocuments(root: string): Promise<ReviewDocument[]> {
-  const brainDir = join(root, ".brain");
-  if (!existsSync(brainDir)) return [];
-
-  return Promise.all(listBrainFiles(brainDir).map((file) => loadBrainReviewDocumentFromFile(root, file)));
+  return Promise.all(Array.from(groupBrainFiles(root).values(), (files) => loadBrainReviewDocumentFromFiles(root, files)));
 }

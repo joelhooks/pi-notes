@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { brainPageExtensions, isBrainPage } from "../src/lib/brain-page";
 
 const root = process.cwd();
 const brainDir = join(root, ".brain");
@@ -16,9 +17,9 @@ function walk(dir: string): string[] {
 
 function isAllowedBrainFile(path: string) {
   if (path.split("/").at(-1) === ".DS_Store") return true;
-  if (path.endsWith(".svx")) return true;
+  if (isBrainPage(path)) return true;
   if (path.startsWith(".brain/data/")) return true;
-  if (path.startsWith(".brain/components/") && path.endsWith(".svelte")) return true;
+  if (path.startsWith(".brain/components/") && (path.endsWith(".svelte") || path.endsWith(".schema.ts"))) return true;
   if (/^\.brain\/[^/]+\.config\.[tj]s$/.test(path)) return true;
   return false;
 }
@@ -42,17 +43,17 @@ if (!existsSync(brainDir)) {
   errors.push("missing .brain/ directory");
 } else {
   const files = walk(brainDir).map((path) => path.slice(root.length + 1));
-  const svxFiles = files.filter((path) => path.endsWith(".svx"));
+  const pageFiles = files.filter(isBrainPage);
   const invalidFiles = files.filter((path) => !isAllowedBrainFile(path));
 
-  if (!existsSync(join(brainDir, "index.svx"))) errors.push("missing .brain/index.svx");
-  if (svxFiles.length === 0) errors.push(".brain/ contains no .svx pages");
+  if (!brainPageExtensions.some((extension) => existsSync(join(brainDir, `index${extension}`)))) errors.push("missing .brain/index.svx or .brain/index.mdfx");
+  if (pageFiles.length === 0) errors.push(".brain/ contains no .svx or .mdfx pages");
   for (const file of invalidFiles) errors.push(`unsupported Brain support file: ${file}`);
   for (const file of files.filter((path) => path.startsWith(".brain/components/") && path.endsWith(".svelte"))) {
     checkBrainComponentPerformance(file, readFileSync(join(root, file), "utf8"));
   }
 
-  console.log(`Brain pages: ${svxFiles.length}`);
+  console.log(`Brain pages: ${pageFiles.length}`);
   for (const warning of warnings) console.warn(`brain:check warning: ${warning}`);
 }
 

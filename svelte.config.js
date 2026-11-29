@@ -9,11 +9,13 @@ function workspaceRoot() {
   return process.env.PI_NOTES_WORKSPACE_ROOT || process.cwd();
 }
 
+/** @param {string} source @param {string} key */
 function parsePluginList(source, key) {
   const block = source.match(new RegExp(`${key}\\s*:\\s*\\[([\\s\\S]*?)\\]`, "m"))?.[1];
   return block ? [...block.matchAll(/["']([^"']+)["']/g)].map((match) => match[1]) : [];
 }
 
+/** @param {string} root @param {string} key */
 function loadBrainPipelinePluginSpecifiers(root, key) {
   for (const name of ["pipeline.config.ts", "pipeline.config.js", "components.config.ts", "components.config.js"]) {
     const path = join(root, ".brain", name);
@@ -22,6 +24,7 @@ function loadBrainPipelinePluginSpecifiers(root, key) {
   return [];
 }
 
+/** @param {string} specifier */
 async function loadPlugin(specifier) {
   const root = workspaceRoot();
   const resolved = specifier.startsWith(".") ? new URL(specifier, `file://${root}/.brain/`).href : specifier;
@@ -30,19 +33,19 @@ async function loadPlugin(specifier) {
 }
 
 function stripFrontmatter() {
-  return (tree) => {
+  return (/** @type {{children: {type: string}[]}} */ tree) => {
     if (!Array.isArray(tree.children)) return;
     tree.children = tree.children.filter((node) => node.type !== "yaml" && node.type !== "toml");
   };
 }
 
 const projectRemarkPlugins = await Promise.all(loadBrainPipelinePluginSpecifiers(workspaceRoot(), "remarkPlugins").map(loadPlugin));
-const remarkPlugins = [remarkFrontmatter, stripFrontmatter, remarkMermaidTldraw, ...projectRemarkPlugins];
-const rehypePlugins = await Promise.all(loadBrainPipelinePluginSpecifiers(workspaceRoot(), "rehypePlugins").map(loadPlugin));
+export const remarkPlugins = [remarkFrontmatter, stripFrontmatter, remarkMermaidTldraw, ...projectRemarkPlugins];
+export const rehypePlugins = await Promise.all(loadBrainPipelinePluginSpecifiers(workspaceRoot(), "rehypePlugins").map(loadPlugin));
 
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
-  extensions: [".svelte", ".svx"],
+  extensions: [".svelte", ".svx", ".mdfx"],
   preprocess: [mdsvex({ extensions: [".svx"], remarkPlugins, rehypePlugins })],
   kit: {
     adapter: adapter(),

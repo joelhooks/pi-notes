@@ -6,6 +6,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { findFreePort } from "./free-port";
+import { brainPageExtensions, isBrainPage } from "../../src/lib/brain-page";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -69,7 +70,7 @@ function brainSystemPrompt() {
     hasBrainDir ? "- Local `.brain/` exists; use it as the durable project knowledge graph." : "- Local `.brain/` was not present at startup; pi-notes should initialize it automatically on first session start.",
     "- Prefer local Brain entries for durable notes, decisions, diagrams, and review receipts.",
     "- Local projects may customize Brain rendering with `.brain/components/**/*.svelte`, `.brain/data/**`, `.brain/components.config.ts`, and `.brain/pipeline.config.ts`.",
-    "- Brain `.svx` documents use the real MDSvX/unified pipeline when rendered by the Document Host. Prefer project-local components over standalone prototype pages.",
+    "- The Document Host renders `.svx` through MDSvX and `.mdfx` through MDFX validation and MDSvX. Prefer project-local components over standalone prototype pages.",
     "- Component resolution is project override first, pi-notes standard component second, clear missing-component error card third.",
     "- Local `remarkPlugins` and `rehypePlugins` must be explicit and safe. After changing the pipeline, run the pi-notes check and open the affected note in the Document Host.",
   ].join("\n");
@@ -83,9 +84,9 @@ function walkFiles(dir: string): string[] {
 }
 
 function isAllowedBrainFile(path: string) {
-  if (path.endsWith(".svx")) return true;
+  if (isBrainPage(path)) return true;
   if (path.startsWith(".brain/data/")) return true;
-  if (path.startsWith(".brain/components/") && path.endsWith(".svelte")) return true;
+  if (path.startsWith(".brain/components/") && (path.endsWith(".svelte") || path.endsWith(".schema.ts"))) return true;
   if (/^\.brain\/[^/]+\.config\.[tj]s$/.test(path)) return true;
   return false;
 }
@@ -109,12 +110,12 @@ function checkLocalBrain(root = process.cwd()) {
     errors.push("missing .brain/ directory");
   } else {
     const files = walkFiles(brainDir).map((path) => path.slice(root.length + 1));
-    const svxFiles = files.filter((path) => path.endsWith(".svx"));
+    const pageFiles = files.filter(isBrainPage);
     const invalidFiles = files.filter((path) => !isAllowedBrainFile(path));
-    pageCount = svxFiles.length;
+    pageCount = pageFiles.length;
 
-    if (!existsSync(join(brainDir, "index.svx"))) errors.push("missing .brain/index.svx");
-    if (svxFiles.length === 0) errors.push(".brain/ contains no .svx pages");
+    if (!brainPageExtensions.some((extension) => existsSync(join(brainDir, `index${extension}`)))) errors.push("missing .brain/index.svx or .brain/index.mdfx");
+    if (pageFiles.length === 0) errors.push(".brain/ contains no .svx or .mdfx pages");
     for (const file of invalidFiles) errors.push(`unsupported Brain support file: ${file}`);
     for (const file of files.filter((path) => path.startsWith(".brain/components/") && path.endsWith(".svelte"))) {
       warnings.push(...componentPerformanceWarnings(file, readFileSync(join(root, file), "utf8")));
@@ -161,7 +162,7 @@ function initLocalBrain() {
   }
 
   const indexPath = join(brainDir, "index.svx");
-  if (!existsSync(indexPath)) {
+  if (!brainPageExtensions.some((extension) => existsSync(join(brainDir, `index${extension}`)))) {
     writeFileSync(
       indexPath,
       [
@@ -171,7 +172,7 @@ function initLocalBrain() {
         "",
         "Open `/notes` in the local pi-notes Document Host to browse entries sorted by PARA.",
         "",
-        "Do not maintain a manual page list here; `.brain/**/*.svx` is discovered automatically.",
+        "Do not maintain a manual page list here; `.brain/**/*.svx` and `.brain/**/*.mdfx` are discovered automatically.",
         "",
       ].join("\n"),
       "utf8",

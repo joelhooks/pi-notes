@@ -3,17 +3,17 @@
   import type { Component } from "svelte";
 
   type FallbackBlock = { id: string; kind: string; text: string; html: string; hash: string };
-  type Props = { entry: string; fallbackBlocks?: FallbackBlock[] };
+  type Props = { entry: string; sourcePath: string; conflicts?: string[]; fallbackBlocks?: FallbackBlock[] };
   type BrainModule = { default: Component };
 
-  let { entry, fallbackBlocks = [] }: Props = $props();
+  let { entry, sourcePath, conflicts, fallbackBlocks = [] }: Props = $props();
 
   const workspaceRoot = import.meta.env.VITE_PI_NOTES_WORKSPACE_ROOT as string | undefined;
   let component = $state<Component | null>(null);
   let error = $state<string | null>(null);
 
-  const modulePath = $derived(`${workspaceRoot || ""}/.brain/${entry}.svx`);
-  const importPath = $derived(`/@fs${modulePath}`);
+  const isMdfx = $derived(sourcePath.endsWith(".mdfx"));
+  const importPath = $derived(`/@fs${`${workspaceRoot || ""}/${sourcePath}`.split("/").map(encodeURIComponent).join("/")}${isMdfx ? "?import" : ""}`);
 
   let host = $state<HTMLElement>();
 
@@ -43,21 +43,33 @@
   $effect(() => {
     component = null;
     error = null;
+    if (conflicts?.length) return;
+    let current = true;
     import(/* @vite-ignore */ importPath)
       .then(async (module: BrainModule) => {
+        if (!current) return;
         component = module.default;
         await tick();
-        markSelectableBlocks();
+        if (current) markSelectableBlocks();
       })
       .catch((cause: unknown) => {
-        error = cause instanceof Error ? cause.message : String(cause);
+        if (current) error = cause instanceof Error ? cause.message : String(cause);
       });
+    return () => { current = false; };
   });
 </script>
 
 <div bind:this={host} class="brain-document">
-{#if error}
-  {#if fallbackBlocks.length > 0}
+{#if conflicts?.length}
+  <section class="brain-render-error" data-brain-twin>
+    <strong>Two Brain files share this entry ID</strong>
+    {#each conflicts as file (file)}<code>{file}</code>{/each}
+    <p>Keep one file for this entry, or rename one to a different ID.</p>
+  </section>
+{:else if error}
+  {#if isMdfx}
+    {@render mdfxRenderFailure()}
+  {:else if fallbackBlocks.length > 0}
     <section class="brain-render-fallback">
       <strong>MDSvX render failed; showing review-safe fallback.</strong>
       <code>{error}</code>
@@ -81,11 +93,26 @@
   {/if}
 {:else if component}
   {@const DocumentComponent = component}
-  <DocumentComponent />
+  {#if isMdfx}
+    <svelte:boundary>
+      <DocumentComponent />
+      {#snippet failed()}{@render mdfxRenderFailure()}{/snippet}
+    </svelte:boundary>
+  {:else}
+    <DocumentComponent />
+  {/if}
 {:else}
-  <section class="brain-render-loading">Loading MDSvX document...</section>
+  <section class="brain-render-loading">Loading {isMdfx ? "MDFX" : "MDSvX"} document...</section>
 {/if}
 </div>
+
+{#snippet mdfxRenderFailure()}
+  <section class="brain-render-error" data-brain-render-error>
+    <strong>MDFX rendering failed</strong>
+    <code>{sourcePath}</code>
+    <p>Check the Document Host log for the rendering error.</p>
+  </section>
+{/snippet}
 
 <style>
   .brain-document :global([data-selectable-block]) { cursor: pointer; border-radius: 8px; transition: outline-color .12s ease, background-color .12s ease; }

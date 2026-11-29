@@ -3,6 +3,8 @@ import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { defineConfig, type Plugin } from "vite";
+import { remarkPlugins, rehypePlugins } from "./svelte.config.js";
+import { brainMdfxPipeline } from "./src/lib/server/brain-mdfx";
 import { injectBrainComponentImports, workspaceRoot } from "./src/lib/server/brain-pipeline";
 import { mermaidTldrawPlugin } from "./src/lib/server/mermaid/vite-plugin";
 
@@ -50,7 +52,14 @@ export default defineConfig({
   define: {
     "import.meta.env.VITE_PI_NOTES_WORKSPACE_ROOT": JSON.stringify(workspaceRoot()),
   },
-  plugins: [supervisorWatch(), brainMdsvexPipeline(), mermaidTldrawPlugin(workspaceRoot()), tailwindcss(), sveltekit()],
+  plugins: [
+    supervisorWatch(),
+    brainMdsvexPipeline(),
+    brainMdfxPipeline(workspaceRoot(), { remarkPlugins, rehypePlugins }),
+    mermaidTldrawPlugin(workspaceRoot()),
+    tailwindcss(),
+    sveltekit(),
+  ],
   resolve: {
     alias: {
       layerchart: resolve(hostNodeModules, "layerchart/dist/index.js"),

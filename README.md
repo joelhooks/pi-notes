@@ -15,7 +15,7 @@ It is not Obsidian in a trench coat. It is a local review surface wired to the a
 
 Long-running agent work needs better artifacts than chat exhaust.
 
-- `.svx` Brain pages keep project memory small, linked, and reviewable.
+- `.svx` and `.mdfx` Brain pages keep project memory small, linked, and reviewable.
 - `.brain/data/**` keeps giant source-derived dumps out of MDSvX.
 - `.brain/components/**` lets projects render rich local review pages without forking pi-notes.
 - Browser feedback comes back to the active Pi session as a Review Batch.
@@ -25,7 +25,7 @@ Long-running agent work needs better artifacts than chat exhaust.
 | Piece | What it does |
 | --- | --- |
 | Pi extension | Adds `/notes`, starts the local Document Host, binds feedback to the current Pi session |
-| Document Host | SvelteKit/mdsvex app that renders `.brain/**/*.svx` at `/notes` |
+| Document Host | SvelteKit/mdsvex app that renders `.brain/**/*.{svx,mdfx}` at `/notes` |
 | Review Surface | Select blocks, write comments, queue feedback, send batches back to Pi |
 | Brain scaffold | Creates `BRAIN.md` and `.brain/` on first awakening when missing |
 | Updatable templates | `pi-notes rig install|update` applies the default Brain scaffold and managed harness instruction blocks |
@@ -91,7 +91,7 @@ Pi session
   │   ├─ starts the local Document Host on a free loopback port
   │   └─ starts a session bridge for Review Batches
   └─ browser at /notes
-      ├─ renders .brain/**/*.svx through mdsvex/Svelte
+      ├─ renders .brain/**/*.{svx,mdfx} through mdsvex/Svelte
       ├─ lazy project components can read .brain/data/**
       └─ sends selected feedback back to the spawning Pi session
 ```
@@ -117,16 +117,16 @@ npm pack --dry-run --json
 
 ## Brain Pages
 
-Brain entries are `.svx` files under `.brain/`:
+Brain entries are `.svx` or `.mdfx` files under `.brain/`:
 
 ```txt
-.brain/projects/my-project.svx
+.brain/projects/my-project.mdfx
 .brain/areas/my-area.svx
 .brain/resources/my-reference.svx
 .brain/archives/old-thing.svx
 ```
 
-Each file becomes a route:
+Routes strip the extension. If two files would share a route, the index lists one entry and the page names both files so you can rename or remove one:
 
 ```txt
 /notes/projects/my-project
@@ -146,9 +146,33 @@ status: active
 
 Allowed statuses: `active`, `queued`, `blocked`, `paused`, `done`, `archived`.
 
+### MDFX components and diagnostics
+
+`.svx` keeps the existing MDSvX pipeline. `.mdfx` checks the note before rendering: use registered PascalCase tags with quoted string props, Markdown children, and no Svelte scripts or expressions. Author MDFX in a trusted workspace; the compiler validates MDFX syntax, not arbitrary HTML.
+
+A Svelte file such as `.brain/components/StatusBadge.svelte` registers `<StatusBadge />`. Add a sibling `StatusBadge.schema.ts` to check its props. Default-export the schema and import `Schema` from `mdfx/schema`, not the workspace's own Effect. The Document Host resolves MDFX imports for schema files from its own install, so the workspace doesn't need to install MDFX. A local tag without a schema accepts string props; a same-name package tag keeps its package schema unless you supply a local schema.
+
+```ts
+import { Schema } from "mdfx/schema";
+
+export default Schema.Struct({ label: Schema.String });
+```
+
+To opt into the rat-stack tag schemas, add the literal `mdfxRegistry` setting to `.brain/pipeline.config.ts`:
+
+```ts
+export default {
+  mdfxRegistry: "mdfx/rat-stack",
+};
+```
+
+This belongs with the Markdown pipeline because it changes what MDFX validates, not what Svelte components the workspace binds. `mdfx/rat-stack` is the only supported package registry. It includes `Ref` for links such as `<Ref target="#claim" />` to a block ending in `{#claim}`. A valid tag without a Svelte renderer shows a missing-component card in place; add a local component to render it.
+
+A diagnostics card means MDFX rejected the page. It shows the source and every diagnostic with its file, line, column, and code. Fix the source and reload the page. The index and other notes still work.
+
 ## Data-Backed Brain Notes
 
-Use `.brain/data/` for large JSON-backed source material. Use `.brain/components/` for renderers. Keep `.svx` as the narrative shell, not the database. Agents should load the bundled `brain-component-composition` skill before substantial `.svx`, `.brain/data`, or `.brain/components` work.
+Use `.brain/data/` for large JSON-backed source material. Use `.brain/components/` for renderers. Keep Brain pages as narrative shells, not databases. Agents should load the bundled `brain-component-composition` skill before substantial Brain page, `.brain/data`, or `.brain/components` work.
 
 Canonical shape:
 
@@ -187,16 +211,16 @@ Performance rules:
 The Brain checker accepts:
 
 ```txt
-.brain/**/*.svx
+.brain/**/*.{svx,mdfx}
 .brain/data/**
-.brain/components/**/*.svelte
+.brain/components/**/*.{svelte,schema.ts}
 .brain/*.config.ts
 .brain/*.config.js
 ```
 
 See `examples/brain-data-backed-note/` and this repo's dogfood page at `.brain/projects/example-data-backed-note.svx`.
 
-Standard components auto-import by tag name: `NoteCallout`, `StatusPill`, `SourceReference`, `ReviewReceipt`, `DiagramFrame`, plus review/support helpers. Project components with the same tag name override package defaults.
+In `.svx`, standard components auto-import by tag name: `NoteCallout`, `StatusPill`, `SourceReference`, `ReviewReceipt`, `DiagramFrame`, plus review/support helpers. Project components with the same tag name override package defaults.
 
 For a reusable provider plus child component scaffold, see `examples/brain-provider-variant-surface/`. It includes `BrainDataProvider`, `BrainSummaryCard`, `BrainReceiptList`, and explicit receipt variants. Use that shape when a Brain surface needs shared data, local UI actions, provenance metadata, and multiple workflow states.
 
