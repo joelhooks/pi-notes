@@ -71,6 +71,8 @@ After installing or changing package refs, run `/reload` in Pi.
 
 The extension auto-connects the session bridge on session start, but it starts the Document Host (`bun run dev` → `vite dev`) only when a page is requested with `/notes open`, `/notes connect` or `/notes brain`. Until then the status line reads `brain (open with /notes open)`. An already-running host for the same cwd is reused.
 
+A Pi started before this change keeps the old extension code loaded. If its Document Host was stopped from outside, the old code won't start a new one, so `/notes open` returns a URL with nothing behind it. Run `/reload` first, then `/notes open`.
+
 ### CLI
 
 ```bash
