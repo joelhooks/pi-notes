@@ -1,10 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
+import { createDocumentHost, type DocumentHostDeps, type EnsureResult, type HostState } from "./document-host";
 import { findFreePort } from "./free-port";
 import { brainPageExtensions, isBrainComponentFile, isBrainPage } from "../../src/lib/brain-page";
 
@@ -218,6 +219,16 @@ function documentHostLogPath() {
   return join(bridgeDir(), "document-host.log");
 }
 
+/** `{ pid, port, cwd, startedAt }` of the last host spawned for this cwd, so a second Pi here can find and reuse it. */
+function documentHostRecordPath() {
+  return join(bridgeDir(), "document-host.json");
+}
+
+function recordedDocumentHostPort() {
+  const port = readJsonFile<{ port?: unknown }>(documentHostRecordPath())?.port;
+  return typeof port === "number" && Number.isInteger(port) ? port : undefined;
+}
+
 function documentHostPidPath() {
   return join(bridgeDir(), "document-host.pid");
 }
@@ -237,6 +248,18 @@ function portlessUrl(route = "/notes") {
 
 function bridgeUrl(path = "") {
   return `http://127.0.0.1:${bridgePort}${path}`;
+}
+
+/** True when a Document Host on `port` answers and serves this cwd. */
+async function isDocumentHostReachable(port: number) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/session`, { signal: AbortSignal.timeout(2_000) });
+    if (!response.ok) return false;
+    const payload = (await response.json()) as { cwd?: string; session?: { cwd?: string } };
+    return payload.cwd === process.cwd() || payload.session?.cwd === process.cwd();
+  } catch {
+    return false;
+  }
 }
 
 
@@ -293,7 +316,7 @@ function writeProcessedState(state: ProcessedState) {
   writeFileSync(processedPath(), `${JSON.stringify({ ...state, updatedAt: new Date().toISOString() }, null, 2)}\n`, "utf8");
 }
 
-function writeBridgeStatus(state: WatchState, route = "/notes") {
+function writeBridgeStatus(state: WatchState, route = "/notes", documentHost: HostState = "not-started", documentHostDetail: string | null = null) {
   mkdirSync(bridgeDir(), { recursive: true });
   writeFileSync(
     statusPath(),
@@ -301,6 +324,8 @@ function writeBridgeStatus(state: WatchState, route = "/notes") {
       {
         state,
         route,
+        documentHost,
+        documentHostDetail,
         url: localUrl(route),
         preferredUrl: portlessUrl(route),
         bridgeUrl: bridgeUrl(),
@@ -394,14 +419,72 @@ function formatBatchForAgent(file: string, batch: ReviewBatch) {
   ].join("\n");
 }
 
-export default function piNotes(pi: ExtensionAPI) {
+function hostStatusText(host: { state: HostState }, route: string) {
+  if (host.state === "not-started") return "brain (open with /notes open)";
+  if (host.state === "starting") return `brain starting ${localUrl(route)}`;
+  if (host.state === "exited" || host.state === "failed") return `brain host ${host.state} (/notes status)`;
+  return `brain ${localUrl(route)}`;
+}
+
+/** One line for /notes open and /notes status. */
+function hostOutcomeText(host: { state: HostState; detail: string | undefined }, route: string) {
+  const log = documentHostLogPath();
+  switch (host.state) {
+    case "not-started":
+      return "document host not started (/notes open)";
+    case "starting":
+      return `document host still starting: ${localUrl(route)} (${host.detail ?? "not answering yet"}; log: ${log})`;
+    case "exited":
+      return `document host exited (${host.detail ?? "unknown"}); log: ${log}`;
+    case "failed":
+      return `document host failed to start (${host.detail ?? "unknown"}); log: ${log}`;
+    default:
+      return `${localUrl(route)} (${host.state})`;
+  }
+}
+
+function spawnDocumentHost(port: number) {
+  mkdirSync(bridgeDir(), { recursive: true });
+  const logFd = openSync(documentHostLogPath(), "a");
+  try {
+    const child = spawn("bun", ["run", "dev"], {
+      cwd: packageRoot,
+      detached: true,
+      env: { ...process.env, PI_NOTES_PORT: String(port), PI_NOTES_WORKSPACE_ROOT: process.cwd(), VITE_PI_NOTES_WORKSPACE_ROOT: process.cwd(), PI_NOTES_SUPERVISOR_PID: String(process.pid) },
+      stdio: ["ignore", logFd, logFd],
+    });
+    // A failed spawn (no bun on PATH, EACCES) arrives as an async "error" event; unhandled, it would crash Pi.
+    child.on("error", (error) => appendTrace("document_host.spawn.error", { port, error: error.message }));
+    if (child.pid) {
+      writeFileSync(documentHostPidPath(), `${child.pid}\n`, "utf8");
+      writeFileSync(documentHostRecordPath(), `${JSON.stringify({ pid: child.pid, port, cwd: process.cwd(), startedAt: new Date().toISOString() })}\n`, "utf8");
+    }
+    child.unref();
+    return child;
+  } finally {
+    closeSync(logFd);
+  }
+}
+
+/** Test seam: replace how the Document Host is spawned, probed or waited on. */
+export type PiNotesOptions = { documentHost?: Partial<Omit<DocumentHostDeps, "port">> };
+
+export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) {
   let watchTimer: ReturnType<typeof setInterval> | undefined;
   let watchState: WatchState = existsSync(sessionPath()) ? "connected" : "disconnected";
   let activeRoute = "/notes";
   let sendQueue: Promise<void> = Promise.resolve();
   let bridgeServer: Server | undefined;
-  let documentHost: ChildProcess | undefined;
   const sseClients = new Set<ServerResponse>();
+  const documentHost = createDocumentHost({
+    port: documentHostPort,
+    isReachable: isDocumentHostReachable,
+    findFreePort: (start) => findFreePort(start),
+    spawnHost: spawnDocumentHost,
+    knownPort: recordedDocumentHostPort,
+    onChildError: (error) => pi.appendEntry("pi-notes-document-host-error", { error: error.message, at: new Date().toISOString() }),
+    ...options.documentHost,
+  });
 
   const emitBridgeEvent = (event: string, data: Record<string, unknown>) => {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -410,10 +493,12 @@ export default function piNotes(pi: ExtensionAPI) {
 
   const setBridgeState = (state: WatchState) => {
     watchState = state;
-    writeBridgeStatus(watchState, activeRoute);
+    writeBridgeStatus(watchState, activeRoute, documentHost.state, documentHost.detail ?? null);
     emitBridgeEvent("bridge", {
       state: watchState,
       route: activeRoute,
+      documentHost: documentHost.state,
+      documentHostDetail: documentHost.detail ?? null,
       url: localUrl(activeRoute),
       preferredUrl: portlessUrl(activeRoute),
       bridgeUrl: bridgeUrl(),
@@ -571,8 +656,10 @@ export default function piNotes(pi: ExtensionAPI) {
       }
 
       if (req.method === "GET" && req.url === "/status") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, state: watchState, route: activeRoute, url: localUrl(activeRoute) }));
+        void refreshHostState().then(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, state: watchState, route: activeRoute, url: localUrl(activeRoute), documentHost: documentHost.state, documentHostDetail: documentHost.detail ?? null }));
+        });
         return;
       }
 
@@ -597,53 +684,35 @@ export default function piNotes(pi: ExtensionAPI) {
     bridgeServer = undefined;
   };
 
-  const isDocumentHostReachable = async () => {
-    try {
-      const response = await fetch(localUrl("/api/session"));
-      if (!response.ok) return false;
-      const payload = (await response.json()) as { cwd?: string; session?: { cwd?: string } };
-      return payload.cwd === process.cwd() || payload.session?.cwd === process.cwd();
-    } catch {
-      return false;
+  const stopDocumentHost = () => documentHost.stop();
+
+  /** Pick up a host that came up (or died) since the last open, and rewrite status.json and session.json if it changed. */
+  const refreshHostState = async () => {
+    const before = `${documentHost.state}:${documentHost.detail ?? ""}`;
+    await documentHost.refresh().catch(() => undefined);
+    if (`${documentHost.state}:${documentHost.detail ?? ""}` === before) return;
+    documentHostPort = documentHost.port;
+    setBridgeState(watchState);
+    const session = readJsonFile<Record<string, unknown>>(sessionPath());
+    if (session) {
+      writeFileSync(sessionPath(), `${JSON.stringify({ ...session, url: localUrl(activeRoute), preferredUrl: portlessUrl(activeRoute), documentHost: documentHost.state, documentHostDetail: documentHost.detail ?? null }, null, 2)}\n`, "utf8");
     }
+    appendTrace("document_host.refresh", { state: documentHost.state, detail: documentHost.detail ?? null, port: documentHost.port });
   };
-
-  const ensureDocumentHost = async () => {
-    if (await isDocumentHostReachable()) return false;
-    if (documentHost && !documentHost.killed) return true;
-    documentHostPort = await findFreePort(documentHostPort);
-    mkdirSync(bridgeDir(), { recursive: true });
-    const logFd = openSync(documentHostLogPath(), "a");
-    documentHost = spawn("bun", ["run", "dev"], {
-      cwd: packageRoot,
-      detached: true,
-      env: { ...process.env, PI_NOTES_PORT: String(documentHostPort), PI_NOTES_WORKSPACE_ROOT: process.cwd(), VITE_PI_NOTES_WORKSPACE_ROOT: process.cwd(), PI_NOTES_SUPERVISOR_PID: String(process.pid) },
-      stdio: ["ignore", logFd, logFd],
-    });
-    if (documentHost.pid) writeFileSync(documentHostPidPath(), `${documentHost.pid}\n`, "utf8");
-    documentHost.unref();
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
-    return true;
-  };
-
-  const stopDocumentHost = () => {
-    const pid = documentHost?.pid;
-    if (pid) {
-      try {
-        process.kill(-pid, "SIGTERM");
-      } catch {
-        documentHost?.kill("SIGTERM");
-      }
-    }
-    documentHost = undefined;
-  };
-
   process.once("exit", stopDocumentHost);
 
-  const connectCurrentSession = async (ctx: Parameters<Parameters<typeof pi.on>[1]>[1], route = "/notes") => {
+  /**
+   * Bind this Pi session to its Brain page. Cheap by default: bridge server and state files only.
+   * `startHost` spawns (or reuses) the Document Host and waits, bounded, until it answers.
+   */
+  const connectCurrentSession = async (ctx: Parameters<Parameters<typeof pi.on>[1]>[1], route = "/notes", { startHost = false } = {}) => {
     mkdirSync(bridgeDir(), { recursive: true });
     activeRoute = route;
-    await ensureDocumentHost();
+    if (startHost) {
+      const host: EnsureResult = await documentHost.ensure();
+      documentHostPort = host.port;
+      appendTrace("document_host.ensure", { ...host, url: localUrl(route) });
+    }
     await startBridgeServer();
     const state = {
       connected: true,
@@ -654,6 +723,9 @@ export default function piNotes(pi: ExtensionAPI) {
       route,
       url: localUrl(route),
       preferredUrl: portlessUrl(route),
+      documentHost: documentHost.state,
+      documentHostDetail: documentHost.detail ?? null,
+      documentHostLog: documentHostLogPath(),
       bridgeUrl: bridgeUrl(),
       eventsUrl: bridgeUrl("/events"),
       reviewBatchesUrl: bridgeUrl("/review-batches"),
@@ -675,8 +747,9 @@ export default function piNotes(pi: ExtensionAPI) {
       pi.appendEntry("pi-notes-brain-initialized", { created, cwd: process.cwd(), initializedAt: new Date().toISOString() });
       ctx.ui.notify(`pi-notes initialized local Brain: ${created.join(", ")}`, "info");
     }
-    const state = await connectCurrentSession(ctx, "/notes");
-    pi.setStatus?.("pi-notes", `brain ${state.url}`);
+    // No Document Host here: most sessions never open a page, and each host is a bun + vite pair.
+    await connectCurrentSession(ctx, "/notes");
+    ctx.ui.setStatus?.("pi-notes", hostStatusText(documentHost, activeRoute));
   });
 
   pi.on("before_agent_start", async (event) => ({
@@ -688,9 +761,16 @@ export default function piNotes(pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       const [subcommand = "help", ...rest] = args.trim().split(/\s+/).filter(Boolean);
 
-      if (subcommand === "connect" || subcommand === "open" || subcommand === "brain") {
-        const state = await connectCurrentSession(ctx, rest[0] || "/notes");
-        ctx.ui.notify(`pi-notes SSE bridge: ${state.url} (portless: ${state.preferredUrl} if configured)`, "success");
+      if ((subcommand === "connect" || subcommand === "open" || subcommand === "brain") && rest[0] !== "check") {
+        const state = await connectCurrentSession(ctx, rest[0] || "/notes", { startHost: true });
+        ctx.ui.setStatus?.("pi-notes", hostStatusText(documentHost, activeRoute));
+        if (state.documentHost === "exited" || state.documentHost === "failed") {
+          ctx.ui.notify(`pi-notes ${hostOutcomeText(documentHost, activeRoute)}`, "error");
+        } else if (state.documentHost === "starting") {
+          ctx.ui.notify(`pi-notes ${hostOutcomeText(documentHost, activeRoute)}`, "warning");
+        } else {
+          ctx.ui.notify(`pi-notes SSE bridge: ${state.url} (portless: ${state.preferredUrl} if configured)`, "success");
+        }
         return;
       }
 
@@ -729,8 +809,10 @@ export default function piNotes(pi: ExtensionAPI) {
         const latest = latestInboxBatch();
         const processed = readProcessedState().processed.length;
         const route = typeof connected?.route === "string" ? connected.route : activeRoute;
+        await refreshHostState();
+        ctx.ui.setStatus?.("pi-notes", hostStatusText(documentHost, route));
         ctx.ui.notify(
-          `pi-notes status: ${connected ? watchState : "not connected"}; ${localUrl(route)}; inbox ${latest ? latest.file : "empty"}; processed ${processed}`,
+          `pi-notes status: ${connected ? watchState : "not connected"}; ${hostOutcomeText(documentHost, route)}; inbox ${latest ? latest.file : "empty"}; processed ${processed}`,
           "info",
         );
         return;

@@ -64,12 +64,12 @@ After installing or changing package refs, run `/reload` in Pi.
 | --- | --- |
 | `/notes` | Open the local notes surface |
 | `/notes status` | Show Document Host and bridge state |
-| `/notes connect` | Repair/rebind the current session bridge |
-| `/notes open` | Open the local notes URL |
+| `/notes connect` | Repair/rebind the current session bridge and start the Document Host |
+| `/notes open` | Start the Document Host if needed and print the local notes URL |
 | `/notes inbox` | Read the latest saved Review Batch |
 | `/notes check` | Validate the local Brain scaffold |
 
-Normal use should not require `/notes connect`; the extension auto-connects on session start.
+The extension auto-connects the session bridge on session start, but it starts the Document Host (`bun run dev` → `vite dev`) only when a page is requested with `/notes open`, `/notes connect` or `/notes brain`. Until then the status line reads `brain (open with /notes open)`. An already-running host for the same cwd is reused.
 
 ### CLI
 
