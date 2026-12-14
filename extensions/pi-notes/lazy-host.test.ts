@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostChild } from "./document-host";
@@ -216,4 +216,47 @@ describe("pi-notes lazy Document Host", () => {
     // Give any stray async error a tick to surface as an unhandled exception.
     await new Promise((resolve) => setTimeout(resolve, 50));
   });
+
+  it("a pid/port file that cannot be written leaves the host tracked, warns, and still stops it on shutdown", async () => {
+    const kills: (string | undefined)[] = [];
+    await reload({
+      isReachable: async () => live,
+      findFreePort: async (start) => start,
+      spawnHost: (port) => {
+        spawned.push(port);
+        live = true;
+        // A pid makes the real recordDocumentHost write; no group kill is attempted (killHost below).
+        return Object.assign(fakeChild(), { pid: 1 }) as FakeChild;
+      },
+      killHost: (_child, signal) => kills.push(signal),
+      wait: { timeoutMs: 1_000, intervalMs: 10 },
+    });
+    await harness.emit("session_start");
+    // The real recordDocumentHost: writing a file over a directory throws EISDIR.
+    mkdirSync(join(dir, ".pi/notes-bridge/document-host.pid"), { recursive: true });
+    await harness.command("notes", "open");
+    expect(spawned).toHaveLength(1);
+    expect(bridgeFile("session.json")).toMatchObject({ documentHost: "ready", documentHostRecordError: expect.stringContaining("EISDIR") });
+    expect(harness.notes.at(-1)).toMatchObject({ type: "warning", message: expect.stringContaining("could not record the document host's pid/port") });
+    expect(harness.entries.some((entry) => entry.type === "pi-notes-document-host-record-error")).toBe(true);
+    await harness.emit("session_shutdown");
+    expect(kills).toEqual(["SIGTERM"]);
+  });
+
+  // Bun's spawn resolves "bun" to itself whatever PATH says, so a fake bun only works under Node (as Pi runs).
+  it.skipIf(Boolean(process.versions.bun))("a real spawn gives the host this cwd's own build-state dir", async () => {
+    const bin = join(dir, "fake-bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "bun"), "#!/bin/sh\nenv\n");
+    chmodSync(join(bin, "bun"), 0o755);
+    await reload({ isReachable: async () => false, findFreePort: async (start) => start, wait: { timeoutMs: 1_000, intervalMs: 10 } });
+    await harness.emit("session_start");
+    process.env.PATH = `${bin}:${previous.path}`;
+    await harness.command("notes", "open");
+    process.env.PATH = previous.path;
+    const log = readFileSync(join(dir, ".pi/notes-bridge/document-host.log"), "utf8");
+    expect(log).toContain(`PI_NOTES_HOST_STATE_DIR=${join(dir, ".pi/notes-bridge/host-state")}`);
+    expect(log).toContain(`PI_NOTES_WORKSPACE_ROOT=${dir}`);
+  });
 });
+

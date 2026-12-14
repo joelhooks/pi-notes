@@ -5,8 +5,9 @@ import { dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { createDocumentHost, type DocumentHostDeps, type EnsureResult, type HostState } from "./document-host";
+import { createDocumentHost, type DocumentHostDeps, type EnsureResult, type HostChild, type HostState } from "./document-host";
 import { findFreePort } from "./free-port";
+import { createSpawnLock } from "./spawn-lock";
 import { brainPageExtensions, isBrainComponentFile, isBrainPage } from "../../src/lib/brain-page";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -443,6 +444,31 @@ function hostOutcomeText(host: { state: HostState; detail: string | undefined },
   }
 }
 
+/** Held while this Pi spawns the cwd's host, so a second Pi opening the same cwd waits and reuses it. */
+function documentHostLockPath() {
+  return join(bridgeDir(), "document-host.lock");
+}
+
+/**
+ * This cwd's own vite cache and SvelteKit outDir. Every host runs in the one pi-notes checkout, so
+ * without this they all share its `.svelte-kit/` and `node_modules/.vite`, and killing several at
+ * once has taken a sibling host down with them. Read by vite.config.ts and svelte.config.js.
+ */
+export function documentHostStateDir(cwd = process.cwd()) {
+  return join(cwd, ".pi", "notes-bridge", "host-state");
+}
+
+export function documentHostEnv(port: number, cwd = process.cwd(), base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    PI_NOTES_PORT: String(port),
+    PI_NOTES_WORKSPACE_ROOT: cwd,
+    VITE_PI_NOTES_WORKSPACE_ROOT: cwd,
+    PI_NOTES_SUPERVISOR_PID: String(process.pid),
+    PI_NOTES_HOST_STATE_DIR: documentHostStateDir(cwd),
+  };
+}
+
 function spawnDocumentHost(port: number) {
   mkdirSync(bridgeDir(), { recursive: true });
   const logFd = openSync(documentHostLogPath(), "a");
@@ -450,20 +476,23 @@ function spawnDocumentHost(port: number) {
     const child = spawn("bun", ["run", "dev"], {
       cwd: packageRoot,
       detached: true,
-      env: { ...process.env, PI_NOTES_PORT: String(port), PI_NOTES_WORKSPACE_ROOT: process.cwd(), VITE_PI_NOTES_WORKSPACE_ROOT: process.cwd(), PI_NOTES_SUPERVISOR_PID: String(process.pid) },
+      env: documentHostEnv(port),
       stdio: ["ignore", logFd, logFd],
     });
     // A failed spawn (no bun on PATH, EACCES) arrives as an async "error" event; unhandled, it would crash Pi.
     child.on("error", (error) => appendTrace("document_host.spawn.error", { port, error: error.message }));
-    if (child.pid) {
-      writeFileSync(documentHostPidPath(), `${child.pid}\n`, "utf8");
-      writeFileSync(documentHostRecordPath(), `${JSON.stringify({ pid: child.pid, port, cwd: process.cwd(), startedAt: new Date().toISOString() })}\n`, "utf8");
-    }
     child.unref();
     return child;
   } finally {
     closeSync(logFd);
   }
+}
+
+/** Pid and port files for a spawned host. Separate from the spawn: if these throw, the child is still tracked. */
+function recordDocumentHost(child: HostChild, port: number) {
+  if (!child.pid) return;
+  writeFileSync(documentHostPidPath(), `${child.pid}\n`, "utf8");
+  writeFileSync(documentHostRecordPath(), `${JSON.stringify({ pid: child.pid, port, cwd: process.cwd(), startedAt: new Date().toISOString() })}\n`, "utf8");
 }
 
 /** Test seam: replace how the Document Host is spawned, probed or waited on. */
@@ -481,7 +510,9 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
     isReachable: isDocumentHostReachable,
     findFreePort: (start) => findFreePort(start),
     spawnHost: spawnDocumentHost,
+    recordHost: recordDocumentHost,
     knownPort: recordedDocumentHostPort,
+    lock: createSpawnLock(documentHostLockPath()),
     onChildError: (error) => pi.appendEntry("pi-notes-document-host-error", { error: error.message, at: new Date().toISOString() }),
     ...options.documentHost,
   });
@@ -708,10 +739,15 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
   const connectCurrentSession = async (ctx: Parameters<Parameters<typeof pi.on>[1]>[1], route = "/notes", { startHost = false } = {}) => {
     mkdirSync(bridgeDir(), { recursive: true });
     activeRoute = route;
+    let recordError: string | null = null;
     if (startHost) {
       const host: EnsureResult = await documentHost.ensure();
       documentHostPort = host.port;
       appendTrace("document_host.ensure", { ...host, url: localUrl(route) });
+      if (host.recordError) {
+        recordError = host.recordError;
+        pi.appendEntry("pi-notes-document-host-record-error", { error: host.recordError, port: host.port, at: new Date().toISOString() });
+      }
     }
     await startBridgeServer();
     const state = {
@@ -726,6 +762,7 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
       documentHost: documentHost.state,
       documentHostDetail: documentHost.detail ?? null,
       documentHostLog: documentHostLogPath(),
+      documentHostRecordError: recordError,
       bridgeUrl: bridgeUrl(),
       eventsUrl: bridgeUrl("/events"),
       reviewBatchesUrl: bridgeUrl("/review-batches"),
@@ -770,6 +807,9 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
           ctx.ui.notify(`pi-notes ${hostOutcomeText(documentHost, activeRoute)}`, "warning");
         } else {
           ctx.ui.notify(`pi-notes SSE bridge: ${state.url} (portless: ${state.preferredUrl} if configured)`, "success");
+        }
+        if (state.documentHostRecordError) {
+          ctx.ui.notify(`pi-notes could not record the document host's pid/port (${state.documentHostRecordError}); other Pis in this cwd will not reuse it, and this Pi still stops it on exit`, "warning");
         }
         return;
       }

@@ -69,7 +69,9 @@ After installing or changing package refs, run `/reload` in Pi.
 | `/notes inbox` | Read the latest saved Review Batch |
 | `/notes check` | Validate the local Brain scaffold |
 
-The extension auto-connects the session bridge on session start, but it starts the Document Host (`bun run dev` → `vite dev`) only when a page is requested with `/notes open`, `/notes connect` or `/notes brain`. Until then the status line reads `brain (open with /notes open)`. An already-running host for the same cwd is reused.
+The extension auto-connects the session bridge on session start, but it starts the Document Host (`bun run dev` → `vite dev`) only when a page is requested with `/notes open`, `/notes connect` or `/notes brain`. Until then the status line reads `brain (open with /notes open)`. An already-running host for the same cwd is reused. When two Pis open the same cwd at once, the one holding `.pi/notes-bridge/document-host.lock` spawns and the other waits for that host. If a host that answered before stops answering while its process still runs, `/notes open` gives it about 3 s, then kills its process group and starts a new one.
+
+Each host the extension starts keeps its vite cache and SvelteKit output in the cwd's `.pi/notes-bridge/host-state/` (`PI_NOTES_HOST_STATE_DIR`), so hosts for different cwds never write to each other's build state.
 
 A Pi started before this change keeps the old extension code loaded. If its Document Host was stopped from outside, the old code won't start a new one, so `/notes open` returns a URL with nothing behind it. Run `/reload` first, then `/notes open`.
 
@@ -317,7 +319,7 @@ Run the Document Host directly:
 bun run dev
 ```
 
-The extension normally starts the host itself with a free `PI_NOTES_PORT`.
+The extension normally starts the host itself with a free `PI_NOTES_PORT` and its own `PI_NOTES_HOST_STATE_DIR`. Without that variable, as here, the host uses the checkout's `.svelte-kit/` and `node_modules/.vite`.
 
 ## Limitations
 

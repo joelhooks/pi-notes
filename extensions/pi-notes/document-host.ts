@@ -59,6 +59,14 @@ export async function waitUntilReachable(check: () => Promise<boolean>, options:
   }
 }
 
+/** The slice of `SpawnLock` (./spawn-lock.ts) the lifecycle needs. */
+export type HostSpawnLock = {
+  acquire(): boolean;
+  setPort(port: number): void;
+  release(): void;
+  other(): { pid: number; port?: number } | undefined;
+};
+
 export type DocumentHostDeps = {
   /** Preferred port; the first free port from here is used when a host must be spawned. */
   port: number;
@@ -67,11 +75,22 @@ export type DocumentHostDeps = {
   findFreePort: (start: number) => Promise<number>;
   /** Spawn `bun run dev` for `port`. May throw; errors are captured, never rethrown. */
   spawnHost: (port: number) => HostChild;
+  /**
+   * Write the pid and port files for a spawned child. May throw: the child stays tracked (and is
+   * stopped by `stop()`), and the error comes back as `recordError`.
+   */
+  recordHost?: (child: HostChild, port: number) => void;
   /** Port of a host another Pi in this cwd recorded, probed before `port`. */
   knownPort?: () => number | undefined;
+  /** Cross-Pi lock: only its holder spawns; everyone else waits for the holder's host. */
+  lock?: HostSpawnLock;
+  /** Signal the child's process group. Default: `process.kill(-pid)`, falling back to `child.kill`. */
+  killHost?: (child: HostChild, signal: NodeJS.Signals) => void;
   /** Called on a child `error` event, for logging. */
   onChildError?: (error: Error) => void;
   wait?: WaitOptions;
+  /** How long a child that answered before may go unanswering on `ensure` before it is killed and replaced. Default 3 s. */
+  recheckMs?: number;
 };
 
 export type EnsureResult = {
@@ -82,6 +101,10 @@ export type EnsureResult = {
   waitedMs: number;
   /** Why the host is not ready: "timed out after 20000 ms", "exit code 1", "signal SIGKILL", "spawn bun ENOENT". */
   detail?: string;
+  /** This call killed a live child that had stopped answering before spawning its replacement. */
+  restarted?: true;
+  /** The host runs, but its pid/port files could not be written: other Pis here will not find it. */
+  recordError?: string;
 };
 
 export type DocumentHost = {
@@ -98,12 +121,35 @@ export type DocumentHost = {
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+function killProcessGroup(child: HostChild, signal: NodeJS.Signals) {
+  try {
+    if (!child.pid) throw new Error("no pid");
+    process.kill(-child.pid, signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // already gone
+    }
+  }
+}
+
 export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
+  const killHost = deps.killHost ?? killProcessGroup;
   let port = deps.port;
   let state: HostState = "not-started";
   let detail: string | undefined;
   let child: HostChild | undefined;
   let childError: Error | undefined;
+  /** Our child has answered at least once, so not answering now means it broke, not that it is slow. */
+  let answered = false;
+  /** Another Pi holds the spawn lock and we are waiting on its host. */
+  let waitingOnPeer = false;
+  /**
+   * Last port a peer's lock advertised. The holder releases the lock as soon as its host answers,
+   * so a waiter whose previous probe just missed would otherwise lose the port and spawn a second host.
+   */
+  let peerPort: number | undefined;
   let inflight: Promise<EnsureResult> | undefined;
 
   const alive = (owned: HostChild | undefined): owned is HostChild =>
@@ -118,48 +164,138 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
     return "exited";
   };
 
+  /** Every state change goes through here. The spawn lock is held only while our own child is starting. */
   const settle = (next: HostState, nextDetail?: string) => {
     state = next;
     detail = nextDetail;
+    waitingOnPeer = false;
+    if (next === "ready") answered = true;
+    if (next !== "starting") deps.lock?.release();
   };
 
   const markDead = () => settle(childError ? "failed" : "exited", deathDetail(child));
 
+  const result = (spawned: boolean, waitedMs: number): EnsureResult => ({
+    port,
+    spawned,
+    state: state as EnsureResult["state"],
+    waitedMs,
+    ...(detail ? { detail } : {}),
+  });
+
+  const candidatePorts = () => {
+    peerPort = deps.lock?.other()?.port ?? peerPort;
+    return [...new Set([peerPort, deps.knownPort?.(), port].filter((p): p is number => typeof p === "number" && p > 0))];
+  };
+
+  /** First candidate port where a host for this cwd answers. */
+  const findReachable = async () => {
+    for (const candidate of candidatePorts()) if (await deps.isReachable(candidate)) return candidate;
+    return undefined;
+  };
+
   const waitForChild = async (spawned: boolean): Promise<EnsureResult> => {
     const owned = child;
-    const result = await waitUntilReachable(() => deps.isReachable(port), { ...deps.wait, exited: () => !alive(owned) });
-    if (result.ready) settle("ready");
-    else if (result.reason === "exited") markDead();
-    else settle("starting", `timed out after ${result.waitedMs} ms`);
-    return { port, spawned, state: state as EnsureResult["state"], waitedMs: result.waitedMs, ...(detail ? { detail } : {}) };
+    const waited = await waitUntilReachable(() => deps.isReachable(port), { ...deps.wait, exited: () => !alive(owned) });
+    if (waited.ready) settle("ready");
+    else if (waited.reason === "exited") markDead();
+    else settle("starting", `timed out after ${waited.waitedMs} ms`);
+    return result(spawned, waited.waitedMs);
+  };
+
+  /**
+   * Another Pi holds the spawn lock. Wait (bounded) for its host to answer, retrying the lock if it
+   * is released or goes stale. Returns undefined once this Pi holds the lock and should spawn.
+   */
+  const waitForPeer = async (lock: HostSpawnLock): Promise<EnsureResult | undefined> => {
+    for (let attempt = 1; !lock.acquire(); attempt += 1) {
+      const holder = lock.other();
+      let found: number | undefined;
+      const waited = await waitUntilReachable(async () => (found = await findReachable()) !== undefined, {
+        ...deps.wait,
+        exited: () => lock.other() === undefined,
+      });
+      if (waited.ready && found !== undefined) {
+        port = found;
+        settle("reused");
+        return result(false, waited.waitedMs);
+      }
+      if (waited.reason === "timeout" || attempt >= 3) {
+        if (holder?.port) port = holder.port;
+        settle("starting", `another Pi (pid ${holder?.pid || "unknown"}) is starting the host; waited ${waited.waitedMs} ms`);
+        waitingOnPeer = true;
+        return result(false, waited.waitedMs);
+      }
+    }
+    return undefined;
   };
 
   const run = async (): Promise<EnsureResult> => {
-    const candidates = [...new Set([deps.knownPort?.(), port].filter((p): p is number => typeof p === "number" && p > 0))];
-    for (const candidate of candidates) {
-      if (!(await deps.isReachable(candidate))) continue;
-      port = candidate;
+    const reachable = await findReachable();
+    if (reachable !== undefined) {
+      port = reachable;
       settle(alive(child) ? "ready" : "reused");
-      return { port, spawned: false, state: state as EnsureResult["state"], waitedMs: 0 };
+      return result(false, 0);
     }
-    if (alive(child)) return waitForChild(false);
+
+    let restarted = false;
+    if (alive(child)) {
+      if (!answered) return waitForChild(false);
+      // It answered before and the process still reads alive, yet nothing answers: vite can die
+      // under a live `bun run dev`. Give it a short grace, then replace it.
+      const owned = child;
+      const recheck = await waitUntilReachable(() => deps.isReachable(port), { ...deps.wait, timeoutMs: deps.recheckMs ?? 3_000, exited: () => !alive(owned) });
+      if (recheck.ready) {
+        settle("ready");
+        return result(false, recheck.waitedMs);
+      }
+      if (alive(owned)) {
+        killHost(owned, "SIGKILL");
+        restarted = true;
+      }
+      child = undefined;
+    }
+    const withRestart = (outcome: EnsureResult): EnsureResult => (restarted ? { ...outcome, restarted: true } : outcome);
+
+    if (deps.lock) {
+      const peer = await waitForPeer(deps.lock);
+      if (peer) return withRestart(peer);
+      // The holder may have finished and released between our probe and our acquire.
+      const late = await findReachable();
+      if (late !== undefined) {
+        port = late;
+        settle("reused");
+        return withRestart(result(false, 0));
+      }
+    }
 
     childError = undefined;
+    answered = false;
+    let spawned: HostChild;
     try {
       port = await deps.findFreePort(port);
-      const spawned = deps.spawnHost(port);
-      child = spawned;
-      spawned.on("error", (error) => {
-        if (child === spawned) childError = error;
-        deps.onChildError?.(error);
-      });
+      deps.lock?.setPort(port);
+      spawned = deps.spawnHost(port);
     } catch (error) {
       child = undefined;
       settle("failed", errorMessage(error));
-      return { port, spawned: false, state: "failed", waitedMs: 0, detail: detail };
+      return withRestart(result(false, 0));
+    }
+    // Tracked before any bookkeeping, so a failed pid/port write cannot orphan it.
+    child = spawned;
+    spawned.on("error", (error) => {
+      if (child === spawned) childError = error;
+      deps.onChildError?.(error);
+    });
+    let recordError: string | undefined;
+    try {
+      deps.recordHost?.(spawned, port);
+    } catch (error) {
+      recordError = errorMessage(error);
     }
     settle("starting");
-    return waitForChild(true);
+    const outcome = withRestart(await waitForChild(true));
+    return recordError ? { ...outcome, recordError } : outcome;
   };
 
   return {
@@ -176,7 +312,7 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
       inflight ??= run()
         .catch((error: unknown): EnsureResult => {
           settle("failed", errorMessage(error));
-          return { port, spawned: false, state: "failed", waitedMs: 0, detail };
+          return result(false, 0);
         })
         .finally(() => {
           inflight = undefined;
@@ -185,7 +321,15 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
     },
     async refresh() {
       if (inflight) return state;
-      if (state === "starting" || state === "ready") {
+      if (waitingOnPeer) {
+        const found = await findReachable();
+        if (found !== undefined) {
+          port = found;
+          settle("reused");
+        } else if (!deps.lock?.other()) {
+          settle("not-started", "the other Pi's host never answered");
+        }
+      } else if (state === "starting" || state === "ready") {
         if (!alive(child)) markDead();
         else if (state === "starting" && (await deps.isReachable(port))) settle("ready");
       } else if (state === "reused" && !(await deps.isReachable(port))) {
@@ -196,17 +340,10 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
     stop() {
       const owned = child;
       child = undefined;
+      answered = false;
       settle("not-started");
-      if (!owned?.pid || owned.exitCode !== null || owned.signalCode !== null) return;
-      try {
-        process.kill(-owned.pid, "SIGTERM");
-      } catch {
-        try {
-          owned.kill("SIGTERM");
-        } catch {
-          // already gone
-        }
-      }
+      if (!owned || owned.exitCode !== null || owned.signalCode !== null) return;
+      killHost(owned, "SIGTERM");
     },
   };
 }

@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { defineConfig, type Plugin } from "vite";
-import { mdfxRemarkPlugins, rehypePlugins } from "./svelte.config.js";
+import { hostStateDir, mdfxRemarkPlugins, rehypePlugins } from "./svelte.config.js";
 import { brainMdfxPipeline, existingRealpath } from "./src/lib/server/brain-mdfx";
 import { injectBrainComponentImports, workspaceRoot } from "./src/lib/server/brain-pipeline";
 import { mermaidTldrawPlugin } from "./src/lib/server/mermaid/vite-plugin";
@@ -13,6 +13,8 @@ const packageRoot = dirname(fileURLToPath(import.meta.url));
 const hostNodeModules = resolve(packageRoot, "node_modules");
 const root = workspaceRoot();
 const brain = resolve(root, ".brain");
+// Per-host dep-optimizer cache; see hostStateDir() in svelte.config.js. Unset: node_modules/.vite.
+const stateDir = hostStateDir();
 
 // The pi extension spawns this dev server detached, and its exit handler never
 // runs when pi is SIGKILLed or the pty dies — which orphaned 87 vite servers
@@ -51,6 +53,7 @@ function brainMdsvexPipeline(): Plugin {
 }
 
 export default defineConfig({
+  ...(stateDir ? { cacheDir: resolve(stateDir, "vite") } : {}),
   define: {
     "import.meta.env.VITE_PI_NOTES_WORKSPACE_ROOT": JSON.stringify(workspaceRoot()),
   },
