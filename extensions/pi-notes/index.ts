@@ -473,30 +473,66 @@ export function isPidAlive(pid: number) {
   }
 }
 
+const STATE_DIR_NAME = /^(\d+)-\d+-[0-9a-f]+$/;
+const DEAD_SINCE = ".dead-since";
+
 /**
- * Delete state dirs whose supervising Pi is gone. A host exits within about 30 s of its supervisor
- * dying (supervisorWatch in vite.config.ts), so a dir older than `minAgeMs` with a dead supervisor
- * has no host left. A recycled supervisor pid only keeps a dir around longer. Never throws.
+ * Delete state dirs whose supervising Pi is gone. Never by mtime alone: the first prune that finds
+ * a dir's supervisor dead writes a `<dir>.dead-since` marker beside it (beside, so the dir's own
+ * mtime is untouched), and the dir goes once that is `deadForMs` old. A host exits within about
+ * 30 s of its supervisor dying (supervisorWatch in vite.config.ts), so by then no host uses it.
+ * A dir over `maxAgeMs` old with a dead supervisor goes at once, even without a marker (say the
+ * marker could not be written). A dir whose supervisor pid is alive is never pruned: a recycled
+ * pid only keeps it around longer. Never throws.
  */
-export function pruneDocumentHostStateDirs(root: string, options: { now?: () => number; isPidAlive?: (pid: number) => boolean; minAgeMs?: number } = {}) {
+export function pruneDocumentHostStateDirs(
+  root: string,
+  options: { now?: () => number; isPidAlive?: (pid: number) => boolean; deadForMs?: number; maxAgeMs?: number } = {},
+) {
   const now = options.now ?? Date.now;
   const pidAlive = options.isPidAlive ?? isPidAlive;
-  const minAgeMs = options.minAgeMs ?? 120_000;
+  const deadForMs = options.deadForMs ?? 120_000;
+  const maxAgeMs = options.maxAgeMs ?? 24 * 60 * 60_000;
   let names: string[];
   try {
     names = readdirSync(root);
   } catch {
     return;
   }
-  for (const name of names) {
-    const supervisor = Number(/^(\d+)-\d+-/.exec(name)?.[1] ?? 0);
-    if (!supervisor || supervisor === process.pid || pidAlive(supervisor)) continue;
+  const quietly = (operation: () => void) => {
     try {
-      if (now() - statSync(join(root, name)).mtimeMs < minAgeMs) continue;
-      rmSync(join(root, name), { recursive: true, force: true });
+      operation();
     } catch {
-      // gone, or not ours to remove
+      // gone, or not ours to touch
     }
+  };
+  for (const name of names) {
+    if (name.endsWith(DEAD_SINCE) && !names.includes(name.slice(0, -DEAD_SINCE.length))) {
+      quietly(() => rmSync(join(root, name), { force: true })); // its dir is already gone
+      continue;
+    }
+    const supervisor = Number(STATE_DIR_NAME.exec(name)?.[1] ?? 0);
+    if (!supervisor || supervisor === process.pid) continue;
+    const dir = join(root, name);
+    const marker = `${dir}${DEAD_SINCE}`;
+    if (pidAlive(supervisor)) {
+      quietly(() => rmSync(marker, { force: true }));
+      continue;
+    }
+    let deadSince: number | undefined;
+    try {
+      deadSince = Number(readFileSync(marker, "utf8"));
+      if (!Number.isFinite(deadSince)) deadSince = undefined;
+    } catch {
+      quietly(() => writeFileSync(marker, String(now()), "utf8"));
+      deadSince = now();
+    }
+    quietly(() => {
+      const deadLongEnough = deadSince !== undefined && now() - deadSince >= deadForMs;
+      if (!deadLongEnough && now() - statSync(dir).mtimeMs < maxAgeMs) return;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(marker, { force: true });
+    });
   }
 }
 

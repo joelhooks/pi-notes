@@ -142,7 +142,12 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
   let childError: Error | undefined;
   /** Our child has answered at least once, so not answering now means it broke, not that it is slow. */
   let answered = false;
-  /** Bumped by `stop()`; an `ensure()` or `refresh()` that sees it change publishes nothing more. */
+  /** Our child sat out one full readiness wait without answering: the next `ensure` replaces it rather than wait forever. */
+  let readyTimedOut = false;
+  /**
+   * Bumped by `stop()` and by each new `ensure()` run. A run or `refresh()` that sees it change
+   * publishes nothing more, so a stale probe cannot overwrite a newer result.
+   */
   let generation = 0;
   let inflight: Promise<EnsureResult> | undefined;
 
@@ -189,7 +194,10 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
       const waited = await step(waitUntilReachable(() => deps.isReachable(port), { ...deps.wait, exited: () => !alive(owned) }));
       if (waited.ready) settle("ready");
       else if (waited.reason === "exited") markDead();
-      else settle("starting", `timed out after ${waited.waitedMs} ms`);
+      else {
+        readyTimedOut = true;
+        settle("starting", `timed out after ${waited.waitedMs} ms`);
+      }
       return result(spawned, waited.waitedMs);
     };
 
@@ -201,9 +209,10 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
         settle("ready");
         return result(false, 0);
       }
-      if (!answered) return waitForChild(false);
-      // Our child answered before and still reads alive, yet nothing answers: vite can die under a
-      // live `bun run dev`. Give it a short grace, then replace it. It is ours, so we may signal it.
+      if (!answered && !readyTimedOut) return waitForChild(false);
+      // Our child answered before, or never answered through a full readiness wait, and still reads
+      // alive: vite can die or wedge under a live `bun run dev`. Give it a short grace, then replace
+      // it. It is ours, so we may signal it.
       const owned = child;
       const recheck = await step(waitUntilReachable(() => deps.isReachable(port), { ...deps.wait, timeoutMs: recheckMs, exited: () => !alive(owned) }));
       if (recheck.ready) {
@@ -228,6 +237,7 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
 
     childError = undefined;
     answered = false;
+    readyTimedOut = false;
     let spawned: HostChild;
     try {
       // A reused host that stopped answering may still hold its port; this finds the next free one.
@@ -266,8 +276,11 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
       return detail;
     },
     ensure() {
-      const gen = generation;
-      inflight ??= run(gen)
+      if (inflight) return inflight;
+      // A new run supersedes any refresh() still waiting on a probe. Only stop() cancels a run:
+      // concurrent ensure() calls share the one in flight above.
+      const gen = ++generation;
+      inflight = run(gen)
         .catch((error: unknown): EnsureResult => {
           // stop() already settled not-started; leave its state alone.
           if (error instanceof Cancelled) return { port, spawned: false, state: "not-started", waitedMs: 0, detail: "stopped" };
@@ -282,7 +295,7 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
     async refresh() {
       if (inflight) return state;
       const gen = generation;
-      /** A probe that resolves after `stop()` must not publish over `not-started`. */
+      /** A probe that resolves after `stop()` or a newer `ensure()` must not publish over their result. */
       const reachable = async (candidate: number) => (await deps.isReachable(candidate)) && gen === generation;
       const unreachable = async (candidate: number) => !(await deps.isReachable(candidate)) && gen === generation;
       if (state === "starting" || state === "ready") {

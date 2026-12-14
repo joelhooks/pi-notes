@@ -51,21 +51,53 @@ describe("per-host build state", () => {
     expect(first).toMatch(new RegExp(`/${process.pid}-4190-[0-9a-f]{8}$`));
   });
 
-  it("prunes only old state dirs whose supervising Pi is gone", () => {
+  it("prunes a state dir only after its supervising Pi has been dead for 2 minutes, never by mtime alone", () => {
     const root = join(dir, "prune");
+    let t = Date.now();
+    const now = () => t;
+    const alive = new Set([222]);
+    const prune = () => pruneDocumentHostStateDirs(root, { now, isPidAlive: (pid) => alive.has(pid) });
     const make = (name: string, ageMs: number) => {
       mkdirSync(join(root, name, "vite"), { recursive: true });
-      const at = (Date.now() - ageMs) / 1000;
+      const at = (t - ageMs) / 1000;
       utimesSync(join(root, name), at, at);
     };
-    make("111-4190-deadold", 10 * 60_000); // supervisor dead, old: pruned
-    make("111-4191-deadnew", 10_000); // supervisor dead, but its host may still be exiting: kept
-    make("222-4192-liveold", 10 * 60_000); // supervisor alive: kept
-    make(`${process.pid}-4193-mine`, 10 * 60_000); // this Pi's own: kept
-    make("notes", 10 * 60_000); // not a state dir: kept
-    pruneDocumentHostStateDirs(root, { isPidAlive: (pid) => pid === 222 });
-    expect(readdirSync(root).sort()).toEqual([`${process.pid}-4193-mine`, "111-4191-deadnew", "222-4192-liveold", "notes"].sort());
+    const hour = 60 * 60_000;
+    make("111-4190-aa", 2 * hour); // supervisor just found dead; mtime is old, but that alone is not enough
+    make("333-4191-bb", 25 * hour); // supervisor dead and the dir is over 24 h old: goes at once
+    make("222-4192-cc", 48 * hour); // supervisor alive: kept however old
+    make(`${process.pid}-4193-dd`, 48 * hour); // this Pi's own: kept
+    make("notes", 48 * hour); // not a state dir: kept
+    writeFileSync(join(root, "444-4194-ee.dead-since"), String(t)); // marker whose dir is gone
+    const list = () => readdirSync(root).sort();
+
+    prune();
+    expect(list()).toEqual([`${process.pid}-4193-dd`, "111-4190-aa", "111-4190-aa.dead-since", "222-4192-cc", "notes"].sort());
+    t += 60_000;
+    prune();
+    expect(list()).toContain("111-4190-aa");
+    t += 61_000;
+    prune();
+    expect(list()).toEqual([`${process.pid}-4193-dd`, "222-4192-cc", "notes"].sort());
     expect(() => pruneDocumentHostStateDirs(join(dir, "missing"))).not.toThrow();
+  });
+
+  it("forgets a dead-since marker when the supervisor pid is alive again", () => {
+    const root = join(dir, "prune-revive");
+    let t = Date.now();
+    let up = false;
+    const prune = () => pruneDocumentHostStateDirs(root, { now: () => t, isPidAlive: () => up });
+    mkdirSync(join(root, "555-4195-ff"), { recursive: true });
+    prune();
+    expect(existsSync(join(root, "555-4195-ff.dead-since"))).toBe(true);
+    up = true;
+    t += 10 * 60_000;
+    prune();
+    expect(readdirSync(root)).toEqual(["555-4195-ff"]);
+    // Dead again: the clock starts over rather than counting the earlier sighting.
+    up = false;
+    prune();
+    expect(existsSync(join(root, "555-4195-ff"))).toBe(true);
   });
 
   it.skipIf(process.getuid?.() === 0)("discards the host's output instead of failing when the log cannot be opened", () => {

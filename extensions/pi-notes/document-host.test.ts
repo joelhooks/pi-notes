@@ -128,11 +128,29 @@ describe("createDocumentHost", () => {
     expect(spawned).toEqual([]);
   });
 
-  it("reports starting after the bound and does not respawn a live child", async () => {
-    const { host, spawned } = setup({ reachableAfterSpawn: false });
+  it("reports starting after the bound, then replaces a child that never answered on the next ensure", async () => {
+    const clock = fakeClock();
+    const kills: string[] = [];
+    const spawned: number[] = [];
+    const host = createDocumentHost({
+      port: 4188,
+      // The first child never answers; its replacement (on 4190) does.
+      isReachable: async (port) => port === 4190 && spawned.includes(4190),
+      findFreePort: async (start) => start + 1,
+      spawnHost: (port) => (spawned.push(port), fakeChild()),
+      killHost: (_child, signal) => kills.push(signal),
+      wait: { ...clock, timeoutMs: 20_000, intervalMs: 250 },
+      recheckMs: 3_000,
+    });
     expect(await host.ensure()).toEqual({ port: 4189, spawned: true, state: "starting", waitedMs: 20_000, detail: "timed out after 20000 ms" });
-    expect(await host.ensure()).toMatchObject({ spawned: false, state: "starting" });
-    expect(spawned).toHaveLength(1);
+    expect(kills).toEqual([]);
+    // The never-ready child gets the short recheck, then is killed and replaced.
+    const before = clock.now();
+    const result = await host.ensure();
+    expect(clock.now() - before).toBe(3_000);
+    expect(kills).toEqual(["SIGKILL"]);
+    expect(spawned).toEqual([4189, 4190]);
+    expect(result).toMatchObject({ spawned: true, state: "ready", port: 4190, restarted: true });
   });
 
   it("refresh turns a host that answers after the deadline into ready", async () => {
@@ -335,6 +353,35 @@ describe("createDocumentHost reuse and shutdown edges", () => {
     const result = await host.ensure();
     expect(kills).toEqual(["SIGKILL"]);
     expect(result).toMatchObject({ spawned: false, state: "reused", port: 4202, restarted: true });
+  });
+
+  it("a refresh whose probe resolves after a newer ensure() does not overwrite its result", async () => {
+    const clock = fakeClock();
+    const answering = new Set([4188]);
+    let hang: ((value: boolean) => void) | undefined;
+    let armed = false;
+    const host = createDocumentHost({
+      port: 4188,
+      // Once armed, the next probe hangs until the test answers it.
+      isReachable: (port) => {
+        if (!armed) return Promise.resolve(answering.has(port));
+        armed = false;
+        return new Promise<boolean>((resolve) => (hang = resolve));
+      },
+      findFreePort: async (start) => start + 1,
+      spawnHost: (port) => (answering.add(port), fakeChild()),
+      killHost: () => undefined,
+      wait: { ...clock, timeoutMs: 1_000, intervalMs: 250 },
+    });
+    expect(await host.ensure()).toMatchObject({ state: "reused", port: 4188 });
+    armed = true;
+    const refreshing = host.refresh(); // probes 4188, which hangs
+    answering.delete(4188);
+    expect(await host.ensure()).toMatchObject({ spawned: true, state: "ready", port: 4189 });
+    hang!(false); // the stale probe says the reused host went away
+    await refreshing;
+    expect(host.state).toBe("ready");
+    expect(host.port).toBe(4189);
   });
 
   it("stop() during findFreePort cancels the ensure: nothing is spawned", async () => {
