@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentHost, waitUntilReachable, type HostChild } from "./document-host";
 
 /** A fake clock: `sleep` advances time instead of waiting. */
@@ -128,11 +128,29 @@ describe("createDocumentHost", () => {
     expect(spawned).toEqual([]);
   });
 
-  it("reports starting after the bound and does not respawn a live child", async () => {
-    const { host, spawned } = setup({ reachableAfterSpawn: false });
+  it("reports starting after the bound, then replaces a child that never answered on the next ensure", async () => {
+    const clock = fakeClock();
+    const kills: string[] = [];
+    const spawned: number[] = [];
+    const host = createDocumentHost({
+      port: 4188,
+      // The first child never answers; its replacement (on 4190) does.
+      isReachable: async (port) => port === 4190 && spawned.includes(4190),
+      findFreePort: async (start) => start + 1,
+      spawnHost: (port) => (spawned.push(port), fakeChild()),
+      killHost: (_child, signal) => kills.push(signal),
+      wait: { ...clock, timeoutMs: 20_000, intervalMs: 250 },
+      recheckMs: 3_000,
+    });
     expect(await host.ensure()).toEqual({ port: 4189, spawned: true, state: "starting", waitedMs: 20_000, detail: "timed out after 20000 ms" });
-    expect(await host.ensure()).toMatchObject({ spawned: false, state: "starting" });
-    expect(spawned).toHaveLength(1);
+    expect(kills).toEqual([]);
+    // The never-ready child gets the short recheck, then is killed and replaced.
+    const before = clock.now();
+    const result = await host.ensure();
+    expect(clock.now() - before).toBe(3_000);
+    expect(kills).toEqual(["SIGKILL"]);
+    expect(spawned).toEqual([4189, 4190]);
+    expect(result).toMatchObject({ spawned: true, state: "ready", port: 4190, restarted: true });
   });
 
   it("refresh turns a host that answers after the deadline into ready", async () => {
@@ -198,6 +216,215 @@ describe("createDocumentHost", () => {
     const { host } = setup();
     await host.ensure();
     host.stop();
+    expect(host.state).toBe("not-started");
+  });
+
+  it("kills and replaces a child that reads alive but stopped answering", async () => {
+    const clock = fakeClock();
+    const children: FakeChild[] = [];
+    const answering = new Set<FakeChild>();
+    const kills: [FakeChild, string][] = [];
+    const host = createDocumentHost({
+      port: 4188,
+      isReachable: async () => children.some((child) => answering.has(child) && child === children.at(-1)),
+      findFreePort: async (start) => start,
+      spawnHost: () => {
+        const child = fakeChild();
+        children.push(child);
+        answering.add(child);
+        return child;
+      },
+      killHost: (child, signal) => kills.push([child as FakeChild, signal]),
+      wait: { ...clock, timeoutMs: 20_000, intervalMs: 250 },
+      recheckMs: 3_000,
+    });
+    expect(await host.ensure()).toMatchObject({ spawned: true, state: "ready" });
+    // vite died under a live `bun run dev`: the process reads alive, nothing answers.
+    answering.delete(children[0]!);
+    const before = clock.now();
+    const result = await host.ensure();
+    expect(clock.now() - before).toBe(3_000);
+    expect(kills).toEqual([[children[0], "SIGKILL"]]);
+    expect(children).toHaveLength(2);
+    expect(result).toMatchObject({ spawned: true, state: "ready", restarted: true });
+  });
+
+  it("does not kill a child that answers again within the recheck bound", async () => {
+    const clock = fakeClock();
+    let child: FakeChild | undefined;
+    let down = 0;
+    const kills: string[] = [];
+    const host = createDocumentHost({
+      port: 4188,
+      // After `down` is set, the next `down` probes fail, then it answers again.
+      isReachable: async () => Boolean(child) && (down > 0 ? (down--, false) : true),
+      findFreePort: async (start) => start,
+      spawnHost: () => (child = fakeChild()),
+      killHost: (_child, signal) => kills.push(signal),
+      wait: { ...clock, timeoutMs: 20_000, intervalMs: 250 },
+      recheckMs: 3_000,
+    });
+    await host.ensure();
+    down = 4;
+    expect(await host.ensure()).toEqual({ port: 4188, spawned: false, state: "ready", waitedMs: 750 });
+    expect(kills).toEqual([]);
+  });
+
+  it("keeps tracking the child when recording its pid/port throws, and reports the error", async () => {
+    const kills: string[] = [];
+    let child: FakeChild | undefined;
+    const host = createDocumentHost({
+      port: 4188,
+      isReachable: async () => Boolean(child),
+      findFreePort: async (start) => start,
+      spawnHost: () => (child = fakeChild()),
+      recordHost: () => {
+        throw new Error("EACCES: permission denied, open 'document-host.pid'");
+      },
+      killHost: (owned, signal) => owned === child && kills.push(signal),
+      wait: { timeoutMs: 1_000, intervalMs: 10 },
+    });
+    expect(await host.ensure()).toEqual({
+      port: 4188,
+      spawned: true,
+      state: "ready",
+      waitedMs: expect.any(Number),
+      recordError: "EACCES: permission denied, open 'document-host.pid'",
+    });
+    expect(await host.ensure()).toMatchObject({ spawned: false, state: "ready" });
+    host.stop();
+    expect(kills).toEqual(["SIGTERM"]);
+  });
+});
+
+describe("createDocumentHost reuse and shutdown edges", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("never signals a reused host that stopped answering; spawns its own on a free port", async () => {
+    const clock = fakeClock();
+    const answering = new Set([4202]);
+    // The hung host still holds its port.
+    const held = new Set([4202]);
+    const spawned: number[] = [];
+    const killHost = vi.fn();
+    const processKill = vi.spyOn(process, "kill");
+    const host = createDocumentHost({
+      port: 4188,
+      isReachable: async (port) => answering.has(port),
+      findFreePort: async (start) => {
+        let port = start;
+        while (held.has(port)) port += 1;
+        return port;
+      },
+      spawnHost: (port) => (spawned.push(port), answering.add(port), held.add(port), fakeChild()),
+      knownPort: () => 4202,
+      killHost,
+      wait: { ...clock, timeoutMs: 20_000, intervalMs: 250 },
+    });
+    expect(await host.ensure()).toMatchObject({ state: "reused", port: 4202 });
+    answering.delete(4202);
+    const result = await host.ensure();
+    expect(result).toMatchObject({ spawned: true, state: "ready", port: 4203 });
+    expect(result.restarted).toBeUndefined();
+    expect(spawned).toEqual([4203]);
+    expect(killHost).not.toHaveBeenCalled();
+    expect(processKill).not.toHaveBeenCalled();
+  });
+
+  it("kills its own hung child even when another Pi's host answers, and reuses that host instead of calling it ready", async () => {
+    const clock = fakeClock();
+    const answering = new Set<number>();
+    const kills: string[] = [];
+    const host = createDocumentHost({
+      port: 4188,
+      isReachable: async (port) => answering.has(port),
+      findFreePort: async (start) => start,
+      spawnHost: (port) => (answering.add(port), fakeChild()),
+      // Another Pi's host for this cwd, recorded once it starts.
+      knownPort: () => (answering.has(4202) ? 4202 : undefined),
+      killHost: (_child, signal) => kills.push(signal),
+      wait: { ...clock, timeoutMs: 20_000, intervalMs: 250 },
+      recheckMs: 3_000,
+    });
+    expect(await host.ensure()).toMatchObject({ spawned: true, state: "ready", port: 4188 });
+    // Our child hangs (alive, not answering); another Pi's host comes up on 4202.
+    answering.delete(4188);
+    answering.add(4202);
+    const result = await host.ensure();
+    expect(kills).toEqual(["SIGKILL"]);
+    expect(result).toMatchObject({ spawned: false, state: "reused", port: 4202, restarted: true });
+  });
+
+  it("a refresh whose probe resolves after a newer ensure() does not overwrite its result", async () => {
+    const clock = fakeClock();
+    const answering = new Set([4188]);
+    let hang: ((value: boolean) => void) | undefined;
+    let armed = false;
+    const host = createDocumentHost({
+      port: 4188,
+      // Once armed, the next probe hangs until the test answers it.
+      isReachable: (port) => {
+        if (!armed) return Promise.resolve(answering.has(port));
+        armed = false;
+        return new Promise<boolean>((resolve) => (hang = resolve));
+      },
+      findFreePort: async (start) => start + 1,
+      spawnHost: (port) => (answering.add(port), fakeChild()),
+      killHost: () => undefined,
+      wait: { ...clock, timeoutMs: 1_000, intervalMs: 250 },
+    });
+    expect(await host.ensure()).toMatchObject({ state: "reused", port: 4188 });
+    armed = true;
+    const refreshing = host.refresh(); // probes 4188, which hangs
+    answering.delete(4188);
+    expect(await host.ensure()).toMatchObject({ spawned: true, state: "ready", port: 4189 });
+    hang!(false); // the stale probe says the reused host went away
+    await refreshing;
+    expect(host.state).toBe("ready");
+    expect(host.port).toBe(4189);
+  });
+
+  it("stop() during findFreePort cancels the ensure: nothing is spawned", async () => {
+    let release!: (port: number) => void;
+    let entered!: () => void;
+    const inFindFreePort = new Promise<void>((resolve) => (entered = resolve));
+    const spawned: number[] = [];
+    const host = createDocumentHost({
+      port: 4188,
+      isReachable: async () => false,
+      findFreePort: () => (entered(), new Promise<number>((resolve) => (release = resolve))),
+      spawnHost: (port) => (spawned.push(port), fakeChild()),
+      wait: { timeoutMs: 1_000, intervalMs: 5 },
+    });
+    const ensuring = host.ensure();
+    await inFindFreePort;
+    host.stop();
+    release(4188);
+    expect(await ensuring).toMatchObject({ spawned: false, state: "not-started", detail: "stopped" });
+    expect(spawned).toEqual([]);
+    expect(host.state).toBe("not-started");
+  });
+
+  it("a refresh whose probe resolves after stop() does not publish over not-started", async () => {
+    const clock = fakeClock();
+    let answer: ((value: boolean) => void) | undefined;
+    let up = false;
+    const host = createDocumentHost({
+      port: 4188,
+      // Once armed, the next probe hangs until the test answers it.
+      isReachable: () => (answer ? new Promise<boolean>((resolve) => (answer = resolve)) : Promise.resolve(up)),
+      findFreePort: async (start) => start,
+      spawnHost: () => fakeChild(),
+      killHost: () => undefined,
+      wait: { ...clock, timeoutMs: 1_000, intervalMs: 250 },
+    });
+    expect(await host.ensure()).toMatchObject({ state: "starting" });
+    answer = () => undefined;
+    const refreshing = host.refresh();
+    host.stop();
+    up = true;
+    answer(true);
+    expect(await refreshing).toBe("not-started");
     expect(host.state).toBe("not-started");
   });
 });

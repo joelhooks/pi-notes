@@ -67,21 +67,35 @@ export type DocumentHostDeps = {
   findFreePort: (start: number) => Promise<number>;
   /** Spawn `bun run dev` for `port`. May throw; errors are captured, never rethrown. */
   spawnHost: (port: number) => HostChild;
+  /**
+   * Write the pid and port files for a spawned child. May throw: the child stays tracked (and is
+   * stopped by `stop()`), and the error comes back as `recordError`.
+   */
+  recordHost?: (child: HostChild, port: number) => void;
   /** Port of a host another Pi in this cwd recorded, probed before `port`. */
   knownPort?: () => number | undefined;
+  /** Signal our own child's process group. Default: `process.kill(-pid)`, falling back to `child.kill`. */
+  killHost?: (child: HostChild, signal: NodeJS.Signals) => void;
   /** Called on a child `error` event, for logging. */
   onChildError?: (error: Error) => void;
   wait?: WaitOptions;
+  /** How long our own child, after answering once, may go unanswering on `ensure` before it is killed and replaced. Default 3 s. */
+  recheckMs?: number;
 };
 
 export type EnsureResult = {
   port: number;
   /** True only when this call spawned the host. */
   spawned: boolean;
-  state: Exclude<HostState, "not-started">;
+  /** `not-started` only when `stop()` cancelled this call. */
+  state: HostState;
   waitedMs: number;
   /** Why the host is not ready: "timed out after 20000 ms", "exit code 1", "signal SIGKILL", "spawn bun ENOENT". */
   detail?: string;
+  /** This call killed our own child, alive but no longer answering, before spawning its replacement. */
+  restarted?: true;
+  /** The host runs, but its pid/port files could not be written: other Pis here will not find it. */
+  recordError?: string;
 };
 
 export type DocumentHost = {
@@ -92,18 +106,49 @@ export type DocumentHost = {
   ensure(): Promise<EnsureResult>;
   /** Re-read the state without spawning: a slow host may have come up, a live one may have died. */
   refresh(): Promise<HostState>;
-  /** Stop the host this session spawned. Never touches a reused host. */
+  /** Stop the host this session spawned, and cancel an `ensure()` or `refresh()` in flight. Never touches a reused host. */
   stop(): void;
 };
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+function killProcessGroup(child: HostChild, signal: NodeJS.Signals) {
+  try {
+    if (!child.pid) throw new Error("no pid");
+    process.kill(-child.pid, signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** `stop()` ran while an `ensure()` was between awaits. */
+class Cancelled extends Error {}
+
+/**
+ * The only process this lifecycle ever signals is a child it spawned itself. A reused host that
+ * stops answering is left alone: `ensure()` spawns our own host on a free port instead.
+ */
 export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
+  const killHost = deps.killHost ?? killProcessGroup;
+  const recheckMs = deps.recheckMs ?? 3_000;
   let port = deps.port;
   let state: HostState = "not-started";
   let detail: string | undefined;
   let child: HostChild | undefined;
   let childError: Error | undefined;
+  /** Our child has answered at least once, so not answering now means it broke, not that it is slow. */
+  let answered = false;
+  /** Our child sat out one full readiness wait without answering: the next `ensure` replaces it rather than wait forever. */
+  let readyTimedOut = false;
+  /**
+   * Bumped by `stop()` and by each new `ensure()` run. A run or `refresh()` that sees it change
+   * publishes nothing more, so a stale probe cannot overwrite a newer result.
+   */
+  let generation = 0;
   let inflight: Promise<EnsureResult> | undefined;
 
   const alive = (owned: HostChild | undefined): owned is HostChild =>
@@ -121,45 +166,103 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
   const settle = (next: HostState, nextDetail?: string) => {
     state = next;
     detail = nextDetail;
+    if (next === "ready") answered = true;
   };
 
   const markDead = () => settle(childError ? "failed" : "exited", deathDetail(child));
 
-  const waitForChild = async (spawned: boolean): Promise<EnsureResult> => {
-    const owned = child;
-    const result = await waitUntilReachable(() => deps.isReachable(port), { ...deps.wait, exited: () => !alive(owned) });
-    if (result.ready) settle("ready");
-    else if (result.reason === "exited") markDead();
-    else settle("starting", `timed out after ${result.waitedMs} ms`);
-    return { port, spawned, state: state as EnsureResult["state"], waitedMs: result.waitedMs, ...(detail ? { detail } : {}) };
-  };
+  const result = (spawned: boolean, waitedMs: number): EnsureResult => ({
+    port,
+    spawned,
+    state,
+    waitedMs,
+    ...(detail ? { detail } : {}),
+  });
 
-  const run = async (): Promise<EnsureResult> => {
-    const candidates = [...new Set([deps.knownPort?.(), port].filter((p): p is number => typeof p === "number" && p > 0))];
-    for (const candidate of candidates) {
-      if (!(await deps.isReachable(candidate))) continue;
-      port = candidate;
-      settle(alive(child) ? "ready" : "reused");
-      return { port, spawned: false, state: state as EnsureResult["state"], waitedMs: 0 };
+  const candidatePorts = () => [...new Set([deps.knownPort?.(), port].filter((p): p is number => typeof p === "number" && p > 0))];
+
+  const run = async (gen: number): Promise<EnsureResult> => {
+    /** Await `promise`, then give up if `stop()` ran meanwhile. Every await in a run goes through here. */
+    const step = async <T>(promise: Promise<T>): Promise<T> => {
+      const value = await promise;
+      if (gen !== generation) throw new Cancelled();
+      return value;
+    };
+
+    const waitForChild = async (spawned: boolean): Promise<EnsureResult> => {
+      const owned = child;
+      const waited = await step(waitUntilReachable(() => deps.isReachable(port), { ...deps.wait, exited: () => !alive(owned) }));
+      if (waited.ready) settle("ready");
+      else if (waited.reason === "exited") markDead();
+      else {
+        readyTimedOut = true;
+        settle("starting", `timed out after ${waited.waitedMs} ms`);
+      }
+      return result(spawned, waited.waitedMs);
+    };
+
+    let restarted = false;
+    // Our own child first, on its own port: a different host answering elsewhere is not our child,
+    // and must not hide that our child stopped answering.
+    if (alive(child)) {
+      if (await step(deps.isReachable(port))) {
+        settle("ready");
+        return result(false, 0);
+      }
+      if (!answered && !readyTimedOut) return waitForChild(false);
+      // Our child answered before, or never answered through a full readiness wait, and still reads
+      // alive: vite can die or wedge under a live `bun run dev`. Give it a short grace, then replace
+      // it. It is ours, so we may signal it.
+      const owned = child;
+      const recheck = await step(waitUntilReachable(() => deps.isReachable(port), { ...deps.wait, timeoutMs: recheckMs, exited: () => !alive(owned) }));
+      if (recheck.ready) {
+        settle("ready");
+        return result(false, recheck.waitedMs);
+      }
+      if (alive(owned)) {
+        killHost(owned, "SIGKILL");
+        restarted = true;
+      }
+      child = undefined;
     }
-    if (alive(child)) return waitForChild(false);
+    const finish = (outcome: EnsureResult, extra: Partial<EnsureResult> = {}): EnsureResult => ({ ...outcome, ...(restarted ? { restarted: true as const } : {}), ...extra });
+
+    for (const candidate of candidatePorts()) {
+      if (await step(deps.isReachable(candidate))) {
+        port = candidate;
+        settle("reused");
+        return finish(result(false, 0));
+      }
+    }
 
     childError = undefined;
+    answered = false;
+    readyTimedOut = false;
+    let spawned: HostChild;
     try {
-      port = await deps.findFreePort(port);
-      const spawned = deps.spawnHost(port);
-      child = spawned;
-      spawned.on("error", (error) => {
-        if (child === spawned) childError = error;
-        deps.onChildError?.(error);
-      });
+      // A reused host that stopped answering may still hold its port; this finds the next free one.
+      port = await step(deps.findFreePort(port));
+      spawned = deps.spawnHost(port);
     } catch (error) {
+      if (error instanceof Cancelled) throw error;
       child = undefined;
       settle("failed", errorMessage(error));
-      return { port, spawned: false, state: "failed", waitedMs: 0, detail: detail };
+      return finish(result(false, 0));
+    }
+    // Tracked before any bookkeeping, so a failed pid/port write cannot orphan it.
+    child = spawned;
+    spawned.on("error", (error) => {
+      if (child === spawned) childError = error;
+      deps.onChildError?.(error);
+    });
+    let recordError: string | undefined;
+    try {
+      deps.recordHost?.(spawned, port);
+    } catch (error) {
+      recordError = errorMessage(error);
     }
     settle("starting");
-    return waitForChild(true);
+    return finish(await waitForChild(true), recordError ? { recordError } : {});
   };
 
   return {
@@ -173,10 +276,16 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
       return detail;
     },
     ensure() {
-      inflight ??= run()
+      if (inflight) return inflight;
+      // A new run supersedes any refresh() still waiting on a probe. Only stop() cancels a run:
+      // concurrent ensure() calls share the one in flight above.
+      const gen = ++generation;
+      inflight = run(gen)
         .catch((error: unknown): EnsureResult => {
+          // stop() already settled not-started; leave its state alone.
+          if (error instanceof Cancelled) return { port, spawned: false, state: "not-started", waitedMs: 0, detail: "stopped" };
           settle("failed", errorMessage(error));
-          return { port, spawned: false, state: "failed", waitedMs: 0, detail };
+          return result(false, 0);
         })
         .finally(() => {
           inflight = undefined;
@@ -185,28 +294,26 @@ export function createDocumentHost(deps: DocumentHostDeps): DocumentHost {
     },
     async refresh() {
       if (inflight) return state;
+      const gen = generation;
+      /** A probe that resolves after `stop()` or a newer `ensure()` must not publish over their result. */
+      const reachable = async (candidate: number) => (await deps.isReachable(candidate)) && gen === generation;
+      const unreachable = async (candidate: number) => !(await deps.isReachable(candidate)) && gen === generation;
       if (state === "starting" || state === "ready") {
         if (!alive(child)) markDead();
-        else if (state === "starting" && (await deps.isReachable(port))) settle("ready");
-      } else if (state === "reused" && !(await deps.isReachable(port))) {
+        else if (state === "starting" && (await reachable(port))) settle("ready");
+      } else if (state === "reused" && (await unreachable(port))) {
         settle("not-started", "reused host went away");
       }
       return state;
     },
     stop() {
+      generation += 1;
       const owned = child;
       child = undefined;
+      answered = false;
       settle("not-started");
-      if (!owned?.pid || owned.exitCode !== null || owned.signalCode !== null) return;
-      try {
-        process.kill(-owned.pid, "SIGTERM");
-      } catch {
-        try {
-          owned.kill("SIGTERM");
-        } catch {
-          // already gone
-        }
-      }
+      if (!owned || owned.exitCode !== null || owned.signalCode !== null) return;
+      killHost(owned, "SIGTERM");
     },
   };
 }

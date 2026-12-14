@@ -1,11 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { createDocumentHost, type DocumentHostDeps, type EnsureResult, type HostState } from "./document-host";
+import { createDocumentHost, type DocumentHostDeps, type EnsureResult, type HostChild, type HostState } from "./document-host";
 import { findFreePort } from "./free-port";
 import { brainPageExtensions, isBrainComponentFile, isBrainPage } from "../../src/lib/brain-page";
 
@@ -443,27 +445,171 @@ function hostOutcomeText(host: { state: HostState; detail: string | undefined },
   }
 }
 
-function spawnDocumentHost(port: number) {
-  mkdirSync(bridgeDir(), { recursive: true });
-  const logFd = openSync(documentHostLogPath(), "a");
+/** Parent of every per-spawn state dir for this cwd. */
+export function documentHostStateRoot(cwd = process.cwd()) {
+  return join(cwd, ".pi", "notes-bridge", "host-state");
+}
+
+/** Fallback parent when the cwd's bridge dir cannot be written. */
+const fallbackStateRoot = () => join(tmpdir(), "pi-notes-host-state");
+
+/**
+ * A fresh vite cache and SvelteKit outDir for one spawned host: `<root>/<supervisor pid>-<port>-<id>`.
+ * Every host runs in the one pi-notes checkout, so without this they all share its `.svelte-kit/`
+ * and `node_modules/.vite`, and killing several at once has taken a sibling host down with them.
+ * Unique per spawn, so two hosts for one cwd never share build state either. Read by
+ * vite.config.ts and svelte.config.js through PI_NOTES_HOST_STATE_DIR.
+ */
+export function documentHostStateDir(root: string, port: number, id = randomUUID().slice(0, 8)) {
+  return join(root, `${process.pid}-${port}-${id}`);
+}
+
+export function isPidAlive(pid: number) {
+  try {
+    process.kill(pid, 0); // signal 0 delivers nothing; it only asks whether the pid exists
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+const STATE_DIR_NAME = /^(\d+)-\d+-[0-9a-f]+$/;
+const DEAD_SINCE = ".dead-since";
+
+/**
+ * Delete state dirs whose supervising Pi is gone. Never by mtime alone: the first prune that finds
+ * a dir's supervisor dead writes a `<dir>.dead-since` marker beside it (beside, so the dir's own
+ * mtime is untouched), and the dir goes once that is `deadForMs` old. A host exits within about
+ * 30 s of its supervisor dying (supervisorWatch in vite.config.ts), so by then no host uses it.
+ * A dir over `maxAgeMs` old with a dead supervisor goes at once, even without a marker (say the
+ * marker could not be written). A dir whose supervisor pid is alive is never pruned: a recycled
+ * pid only keeps it around longer. Never throws.
+ */
+export function pruneDocumentHostStateDirs(
+  root: string,
+  options: { now?: () => number; isPidAlive?: (pid: number) => boolean; deadForMs?: number; maxAgeMs?: number } = {},
+) {
+  const now = options.now ?? Date.now;
+  const pidAlive = options.isPidAlive ?? isPidAlive;
+  const deadForMs = options.deadForMs ?? 120_000;
+  const maxAgeMs = options.maxAgeMs ?? 24 * 60 * 60_000;
+  let names: string[];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return;
+  }
+  const quietly = (operation: () => void) => {
+    try {
+      operation();
+    } catch {
+      // gone, or not ours to touch
+    }
+  };
+  for (const name of names) {
+    if (name.endsWith(DEAD_SINCE) && !names.includes(name.slice(0, -DEAD_SINCE.length))) {
+      quietly(() => rmSync(join(root, name), { force: true })); // its dir is already gone
+      continue;
+    }
+    const supervisor = Number(STATE_DIR_NAME.exec(name)?.[1] ?? 0);
+    if (!supervisor || supervisor === process.pid) continue;
+    const dir = join(root, name);
+    const marker = `${dir}${DEAD_SINCE}`;
+    if (pidAlive(supervisor)) {
+      quietly(() => rmSync(marker, { force: true }));
+      continue;
+    }
+    let deadSince: number | undefined;
+    try {
+      deadSince = Number(readFileSync(marker, "utf8"));
+      if (!Number.isFinite(deadSince)) deadSince = undefined;
+    } catch {
+      quietly(() => writeFileSync(marker, String(now()), "utf8"));
+      deadSince = now();
+    }
+    quietly(() => {
+      const deadLongEnough = deadSince !== undefined && now() - deadSince >= deadForMs;
+      if (!deadLongEnough && now() - statSync(dir).mtimeMs < maxAgeMs) return;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(marker, { force: true });
+    });
+  }
+}
+
+/** Create this spawn's state dir under the cwd, or under the temp dir when the cwd's bridge dir is not writable. */
+function prepareDocumentHostStateDir(port: number, cwd = process.cwd()) {
+  for (const root of [documentHostStateRoot(cwd), fallbackStateRoot()]) {
+    pruneDocumentHostStateDirs(root);
+    const dir = documentHostStateDir(root, port);
+    try {
+      mkdirSync(dir, { recursive: true });
+      return dir;
+    } catch {
+      // try the next root
+    }
+  }
+  return documentHostStateDir(fallbackStateRoot(), port);
+}
+
+export function documentHostEnv(port: number, stateDir: string, cwd = process.cwd(), base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    PI_NOTES_PORT: String(port),
+    PI_NOTES_WORKSPACE_ROOT: cwd,
+    VITE_PI_NOTES_WORKSPACE_ROOT: cwd,
+    PI_NOTES_SUPERVISOR_PID: String(process.pid),
+    PI_NOTES_HOST_STATE_DIR: stateDir,
+  };
+}
+
+/**
+ * The child's stdio: appended to `logPath`, or discarded when the log cannot be opened (an
+ * unwritable bridge dir must not stop the host from starting). Call `close` after spawning.
+ */
+export function documentHostStdio(logPath: string): { stdio: "ignore" | ["ignore", number, number]; close: () => void; error?: string } {
+  try {
+    mkdirSync(dirname(logPath), { recursive: true });
+    const fd = openSync(logPath, "a");
+    return { stdio: ["ignore", fd, fd], close: () => closeSync(fd) };
+  } catch (error) {
+    return { stdio: "ignore", close: () => undefined, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** Trace without throwing: the bridge dir may be the thing that is unwritable. */
+function tryTrace(event: string, fields: Record<string, unknown>) {
+  try {
+    appendTrace(event, fields);
+  } catch {
+    // nowhere to write it
+  }
+}
+
+export function spawnDocumentHost(port: number) {
+  const output = documentHostStdio(documentHostLogPath());
+  const stateDir = prepareDocumentHostStateDir(port);
   try {
     const child = spawn("bun", ["run", "dev"], {
       cwd: packageRoot,
       detached: true,
-      env: { ...process.env, PI_NOTES_PORT: String(port), PI_NOTES_WORKSPACE_ROOT: process.cwd(), VITE_PI_NOTES_WORKSPACE_ROOT: process.cwd(), PI_NOTES_SUPERVISOR_PID: String(process.pid) },
-      stdio: ["ignore", logFd, logFd],
+      env: documentHostEnv(port, stateDir),
+      stdio: output.stdio,
     });
+    if (output.error) tryTrace("document_host.log.error", { port, error: output.error });
     // A failed spawn (no bun on PATH, EACCES) arrives as an async "error" event; unhandled, it would crash Pi.
-    child.on("error", (error) => appendTrace("document_host.spawn.error", { port, error: error.message }));
-    if (child.pid) {
-      writeFileSync(documentHostPidPath(), `${child.pid}\n`, "utf8");
-      writeFileSync(documentHostRecordPath(), `${JSON.stringify({ pid: child.pid, port, cwd: process.cwd(), startedAt: new Date().toISOString() })}\n`, "utf8");
-    }
+    child.on("error", (error) => tryTrace("document_host.spawn.error", { port, error: error.message }));
     child.unref();
     return child;
   } finally {
-    closeSync(logFd);
+    output.close();
   }
+}
+
+/** Pid and port files for a spawned host. Separate from the spawn: if these throw, the child is still tracked. */
+function recordDocumentHost(child: HostChild, port: number) {
+  if (!child.pid) return;
+  writeFileSync(documentHostPidPath(), `${child.pid}\n`, "utf8");
+  writeFileSync(documentHostRecordPath(), `${JSON.stringify({ pid: child.pid, port, cwd: process.cwd(), startedAt: new Date().toISOString() })}\n`, "utf8");
 }
 
 /** Test seam: replace how the Document Host is spawned, probed or waited on. */
@@ -481,6 +627,7 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
     isReachable: isDocumentHostReachable,
     findFreePort: (start) => findFreePort(start),
     spawnHost: spawnDocumentHost,
+    recordHost: recordDocumentHost,
     knownPort: recordedDocumentHostPort,
     onChildError: (error) => pi.appendEntry("pi-notes-document-host-error", { error: error.message, at: new Date().toISOString() }),
     ...options.documentHost,
@@ -708,10 +855,15 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
   const connectCurrentSession = async (ctx: Parameters<Parameters<typeof pi.on>[1]>[1], route = "/notes", { startHost = false } = {}) => {
     mkdirSync(bridgeDir(), { recursive: true });
     activeRoute = route;
+    let recordError: string | null = null;
     if (startHost) {
       const host: EnsureResult = await documentHost.ensure();
       documentHostPort = host.port;
       appendTrace("document_host.ensure", { ...host, url: localUrl(route) });
+      if (host.recordError) {
+        recordError = host.recordError;
+        pi.appendEntry("pi-notes-document-host-record-error", { error: host.recordError, port: host.port, at: new Date().toISOString() });
+      }
     }
     await startBridgeServer();
     const state = {
@@ -726,6 +878,7 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
       documentHost: documentHost.state,
       documentHostDetail: documentHost.detail ?? null,
       documentHostLog: documentHostLogPath(),
+      documentHostRecordError: recordError,
       bridgeUrl: bridgeUrl(),
       eventsUrl: bridgeUrl("/events"),
       reviewBatchesUrl: bridgeUrl("/review-batches"),
@@ -770,6 +923,9 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
           ctx.ui.notify(`pi-notes ${hostOutcomeText(documentHost, activeRoute)}`, "warning");
         } else {
           ctx.ui.notify(`pi-notes SSE bridge: ${state.url} (portless: ${state.preferredUrl} if configured)`, "success");
+        }
+        if (state.documentHostRecordError) {
+          ctx.ui.notify(`pi-notes could not record the document host's pid/port (${state.documentHostRecordError}); other Pis in this cwd will not reuse it, and this Pi still stops it on exit`, "warning");
         }
         return;
       }

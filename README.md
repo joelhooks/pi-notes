@@ -69,7 +69,9 @@ After installing or changing package refs, run `/reload` in Pi.
 | `/notes inbox` | Read the latest saved Review Batch |
 | `/notes check` | Validate the local Brain scaffold |
 
-The extension auto-connects the session bridge on session start, but it starts the Document Host (`bun run dev` → `vite dev`) only when a page is requested with `/notes open`, `/notes connect` or `/notes brain`. Until then the status line reads `brain (open with /notes open)`. An already-running host for the same cwd is reused.
+The extension auto-connects the session bridge on session start, but it starts the Document Host (`bun run dev` → `vite dev`) only when a page is requested with `/notes open`, `/notes connect` or `/notes brain`. Until then the status line reads `brain (open with /notes open)`. A host for the same cwd that answers is reused; its port is read from `.pi/notes-bridge/document-host.json`. Otherwise the Pi spawns its own host on a free port. There is no cross-Pi lock: two Pis opening the same cwd at the same moment can each start a host. A Pi only ever signals a host it spawned itself. If its own host stops answering while its process still runs, or never answered through a full startup wait, the next `/notes open` gives it about 3 s, then kills that host's process group and starts a new one. If a reused host stops answering, the Pi leaves it alone and spawns its own host on another free port. If its log file in `.pi/notes-bridge` can't be opened, the host is still spawned, with its output discarded.
+
+Each host the extension starts gets its own vite cache and SvelteKit output, in a fresh dir under the cwd's `.pi/notes-bridge/host-state/` (`PI_NOTES_HOST_STATE_DIR`), or under the system temp dir when that isn't writable. So no two hosts share build state, even two for the same cwd. A later spawn deletes a state dir once the Pi that started it has been seen gone for at least 2 minutes (a `.dead-since` marker beside the dir records when), or at once if that Pi is gone and the dir is over 24 hours old. A dir whose Pi is still running is never deleted. A host exits within about 30 s of its Pi going away, so no running host loses its state.
 
 A Pi started before this change keeps the old extension code loaded. If its Document Host was stopped from outside, the old code won't start a new one, so `/notes open` returns a URL with nothing behind it. Run `/reload` first, then `/notes open`.
 
@@ -317,7 +319,7 @@ Run the Document Host directly:
 bun run dev
 ```
 
-The extension normally starts the host itself with a free `PI_NOTES_PORT`.
+The extension normally starts the host itself with a free `PI_NOTES_PORT` and its own `PI_NOTES_HOST_STATE_DIR`. Without that variable, as here, the host uses the checkout's `.svelte-kit/` and `node_modules/.vite`.
 
 ## Limitations
 
