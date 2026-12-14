@@ -4,11 +4,16 @@
  * Two Pis opening the same cwd at once would each probe, find nothing, and spawn a host. The
  * one that takes this lock spawns; the other waits for that host to answer and reuses it.
  *
- * The lock is a file holding `{ pid, port, at, token }`. It is created with link(2) from a fully
- * written temp file, so it appears atomically, already holding its content, and never replaces
- * an existing lock (the same guarantee as `open(O_EXCL)`, without an empty-file window).
- * A lock is stale when its pid is dead or it is older than `staleMs`; a stale lock is renamed
- * aside before it is taken, and put back if the rename caught a fresh one instead.
+ * - The lock file holds `{ pid, at, token }` and is never rewritten. It is created with link(2)
+ *   from a fully written temp file, so it appears atomically, already holding its content, and
+ *   never replaces an existing lock (the guarantee of `open(O_EXCL)`, without an empty-file window).
+ * - The port the holder spawns on goes in a sidecar named after the holder's token. Only that
+ *   holder ever writes it, so a delayed old holder can never clobber a new holder's port.
+ * - A lock is only ever removed by renaming it aside first and reading what was moved: if it is
+ *   not the lock this process meant to remove (ours on release, the judged stale one on takeover),
+ *   it is linked back. So a holder delayed between its check and its removal cannot delete the
+ *   lock another Pi took over in between.
+ * - A lock is stale when its pid is dead or it is older than `staleMs`.
  */
 import { randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -16,10 +21,13 @@ import { dirname } from "node:path";
 
 export type SpawnLockHolder = { pid: number; port?: number; at: number; token: string };
 
+/** `busy`: another live holder has it. `error`: the lock file could not be written or read at all. */
+export type AcquireResult = { status: "acquired" } | { status: "busy" } | { status: "error"; error: string };
+
 export type SpawnLock = {
-  /** Take the lock, clearing a stale one first. True when this lock holds it (again). Never throws. */
-  acquire(): boolean;
-  /** Record the port the holder is spawning on, so waiters probe it. No-op unless held. */
+  /** Take the lock, clearing a stale one first. Never throws. */
+  acquire(): AcquireResult;
+  /** Advertise the port the holder is spawning on, so waiters probe it. No-op unless held. */
   setPort(port: number): void;
   /** Drop the lock if this lock holds it. Never removes another holder's lock. */
   release(): void;
@@ -33,6 +41,8 @@ export type SpawnLockOptions = {
   now?: () => number;
   pid?: number;
   isPidAlive?: (pid: number) => boolean;
+  /** Test seam: runs after an ownership check passes and before the write or removal it guards. */
+  beforeCommit?: (operation: "release" | "setPort" | "breakStale") => void;
 };
 
 export function isPidAlive(pid: number) {
@@ -45,13 +55,25 @@ export function isPidAlive(pid: number) {
   }
 }
 
+const errorCode = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const unlinkQuietly = (path: string) => {
+  try {
+    unlinkSync(path);
+  } catch {
+    // gone
+  }
+};
+
 export function createSpawnLock(path: string, options: SpawnLockOptions = {}): SpawnLock {
   const staleMs = options.staleMs ?? 60_000;
   const now = options.now ?? Date.now;
   const pid = options.pid ?? process.pid;
   const pidAlive = options.isPidAlive ?? isPidAlive;
+  const beforeCommit = options.beforeCommit ?? (() => undefined);
   const token = randomUUID();
-  let mine: SpawnLockHolder | undefined;
+  const portPath = (holderToken: string) => `${path}.${holderToken}.port`;
+  let held = false;
 
   const readRaw = () => {
     try {
@@ -69,6 +91,14 @@ export function createSpawnLock(path: string, options: SpawnLockOptions = {}): S
     }
     return undefined;
   };
+  const readPort = (holderToken: string) => {
+    try {
+      const port = Number(readFileSync(portPath(holderToken), "utf8"));
+      return Number.isInteger(port) && port > 0 ? port : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   const ageMs = () => {
     try {
       return now() - statSync(path).mtimeMs;
@@ -77,96 +107,92 @@ export function createSpawnLock(path: string, options: SpawnLockOptions = {}): S
     }
   };
   const isStale = (holder: SpawnLockHolder | undefined) => (holder ? !pidAlive(holder.pid) || now() - holder.at > staleMs : ageMs() > staleMs);
-  const held = () => Boolean(mine && parse(readRaw())?.token === token);
+  const ours = () => held && parse(readRaw())?.token === token;
 
-  /** Write `holder` to a temp file and link (create) or rename (replace) it into place. */
-  const put = (holder: SpawnLockHolder, mode: "create" | "replace") => {
-    const temp = `${path}.${pid}.${randomUUID()}.tmp`;
-    writeFileSync(temp, `${JSON.stringify(holder)}\n`, "utf8");
-    try {
-      if (mode === "create") linkSync(temp, path);
-      else renameSync(temp, path);
-    } finally {
-      try {
-        unlinkSync(temp);
-      } catch {
-        // renamed away
-      }
-    }
-  };
-
-  /** Move a lock judged stale aside; if the file moved is no longer the one judged, put it back. */
-  const breakStale = (judged: string | undefined) => {
-    const aside = `${path}.${pid}.${randomUUID()}.stale`;
+  /**
+   * Remove the lock only if it is still `expected` (raw content). Renames it aside, then reads what
+   * actually moved: anything else is linked back. True when `expected` was removed.
+   */
+  const removeIf = (expected: string, operation: "release" | "breakStale") => {
+    beforeCommit(operation);
+    const aside = `${path}.${pid}.${randomUUID()}.aside`;
     try {
       renameSync(path, aside);
     } catch {
-      return; // already gone
+      return false; // already gone
     }
     try {
-      if (readFileSync(aside, "utf8") !== judged) linkSync(aside, path);
-    } catch {
-      // a third process created a lock meanwhile; theirs stands
-    } finally {
+      if (readFileSync(aside, "utf8") === expected) return true;
       try {
-        unlinkSync(aside);
+        linkSync(aside, path);
       } catch {
-        // gone
+        // A third process created a lock in the instant the path was empty; theirs stands.
       }
+      return false;
+    } finally {
+      unlinkQuietly(aside);
     }
   };
 
-  const tryCreate = () => {
-    const holder: SpawnLockHolder = { pid, at: now(), token };
+  /** Create the lock. `busy` when one exists; `error` for anything else (unwritable dir, no space). */
+  const tryCreate = (): AcquireResult => {
+    const temp = `${path}.${pid}.${randomUUID()}.tmp`;
     try {
-      put(holder, "create");
-      mine = holder;
-      return true;
-    } catch {
-      return false;
+      writeFileSync(temp, `${JSON.stringify({ pid, at: now(), token })}\n`, "utf8");
+      linkSync(temp, path);
+      held = true;
+      return { status: "acquired" };
+    } catch (error) {
+      return errorCode(error) === "EEXIST" ? { status: "busy" } : { status: "error", error: errorMessage(error) };
+    } finally {
+      unlinkQuietly(temp);
     }
   };
 
   return {
     acquire() {
-      if (held()) return true;
-      mine = undefined;
+      if (ours()) return { status: "acquired" };
+      held = false;
       try {
         mkdirSync(dirname(path), { recursive: true });
-      } catch {
-        return false;
+      } catch (error) {
+        return { status: "error", error: errorMessage(error) };
       }
-      if (tryCreate()) return true;
+      const first = tryCreate();
+      if (first.status !== "busy") return first;
       const raw = readRaw();
-      if (!isStale(parse(raw))) return false;
-      breakStale(raw);
+      const holder = parse(raw);
+      if (raw === undefined || !isStale(holder)) return { status: "busy" };
+      if (removeIf(raw, "breakStale") && holder) unlinkQuietly(portPath(holder.token));
       return tryCreate();
     },
     setPort(port) {
-      if (!mine || !held()) return;
-      mine = { ...mine, port };
+      if (!ours()) return;
+      beforeCommit("setPort");
+      // Our own token's sidecar: nobody else writes it, so a lost lock leaves only an orphan file.
+      const temp = `${portPath(token)}.${randomUUID()}.tmp`;
       try {
-        put(mine, "replace");
+        writeFileSync(temp, String(port), "utf8");
+        renameSync(temp, portPath(token));
       } catch {
+        unlinkQuietly(temp);
         // waiters still find the host through the host record or the default port
       }
     },
     release() {
-      if (held()) {
-        try {
-          unlinkSync(path);
-        } catch {
-          // gone
-        }
-      }
-      mine = undefined;
+      const raw = readRaw();
+      if (held && parse(raw)?.token === token && raw !== undefined) removeIf(raw, "release");
+      unlinkQuietly(portPath(token));
+      held = false;
     },
     other() {
       const raw = readRaw();
       if (raw === undefined) return undefined;
       const holder = parse(raw);
       if (holder?.token === token || isStale(holder)) return undefined;
-      return holder ?? { pid: 0, at: now(), token: "" };
+      if (!holder) return { pid: 0, at: now(), token: "" };
+      const port = readPort(holder.token);
+      return port ? { ...holder, port } : holder;
     },
   };
 }

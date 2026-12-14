@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { createDocumentHost, type DocumentHostDeps, type EnsureResult, type HostChild, type HostState } from "./document-host";
 import { findFreePort } from "./free-port";
+import { isDocumentHostProcess } from "./host-process";
 import { createSpawnLock } from "./spawn-lock";
 import { brainPageExtensions, isBrainComponentFile, isBrainPage } from "../../src/lib/brain-page";
 
@@ -223,6 +224,15 @@ function documentHostLogPath() {
 /** `{ pid, port, cwd, startedAt }` of the last host spawned for this cwd, so a second Pi here can find and reuse it. */
 function documentHostRecordPath() {
   return join(bridgeDir(), "document-host.json");
+}
+
+/** The recorded host process for this cwd, if its record is for this cwd. */
+function recordedDocumentHost() {
+  const record = readJsonFile<{ pid?: unknown; port?: unknown; cwd?: unknown }>(documentHostRecordPath());
+  const { pid, port, cwd } = record ?? {};
+  if (cwd !== process.cwd() || typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return undefined;
+  if (typeof port !== "number" || !Number.isInteger(port)) return undefined;
+  return { pid, port };
 }
 
 function recordedDocumentHostPort() {
@@ -513,6 +523,9 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
     recordHost: recordDocumentHost,
     knownPort: recordedDocumentHostPort,
     lock: createSpawnLock(documentHostLockPath()),
+    onLockError: (error) => appendTrace("document_host.lock.error", { error }),
+    recordedHost: recordedDocumentHost,
+    isHostProcess: (pid) => isDocumentHostProcess(pid),
     onChildError: (error) => pi.appendEntry("pi-notes-document-host-error", { error: error.message, at: new Date().toISOString() }),
     ...options.documentHost,
   });
@@ -744,6 +757,9 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
       const host: EnsureResult = await documentHost.ensure();
       documentHostPort = host.port;
       appendTrace("document_host.ensure", { ...host, url: localUrl(route) });
+      if (host.lockError) {
+        pi.appendEntry("pi-notes-document-host-lock-error", { error: host.lockError, port: host.port, at: new Date().toISOString() });
+      }
       if (host.recordError) {
         recordError = host.recordError;
         pi.appendEntry("pi-notes-document-host-record-error", { error: host.recordError, port: host.port, at: new Date().toISOString() });
