@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { documentHostEnv, documentHostStateDir } from "./index";
+import { documentHostEnv, documentHostStateDir, documentHostStateRoot, documentHostStdio, pruneDocumentHostStateDirs } from "./index";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -36,10 +36,57 @@ describe("per-host build state", () => {
   });
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-  it("the spawned host's env points at this cwd's own state dir", () => {
-    const env = documentHostEnv(4190, "/work/a", { PATH: "/bin" });
-    expect(env).toMatchObject({ PATH: "/bin", PI_NOTES_PORT: "4190", PI_NOTES_WORKSPACE_ROOT: "/work/a", PI_NOTES_HOST_STATE_DIR: "/work/a/.pi/notes-bridge/host-state" });
-    expect(documentHostStateDir("/work/b")).not.toBe(documentHostStateDir("/work/a"));
+  it("the spawned host's env points at its own state dir", () => {
+    const env = documentHostEnv(4190, "/work/a/.pi/notes-bridge/host-state/1-4190-x", "/work/a", { PATH: "/bin" });
+    expect(env).toMatchObject({ PATH: "/bin", PI_NOTES_PORT: "4190", PI_NOTES_WORKSPACE_ROOT: "/work/a", PI_NOTES_HOST_STATE_DIR: "/work/a/.pi/notes-bridge/host-state/1-4190-x" });
+  });
+
+  it("gives every spawn a fresh state dir, even for one cwd and port", () => {
+    const root = documentHostStateRoot("/work/a");
+    expect(root).toBe("/work/a/.pi/notes-bridge/host-state");
+    const first = documentHostStateDir(root, 4190);
+    const second = documentHostStateDir(root, 4190);
+    expect(first).not.toBe(second);
+    expect(dirname(first)).toBe(root);
+    expect(first).toMatch(new RegExp(`/${process.pid}-4190-[0-9a-f]{8}$`));
+  });
+
+  it("prunes only old state dirs whose supervising Pi is gone", () => {
+    const root = join(dir, "prune");
+    const make = (name: string, ageMs: number) => {
+      mkdirSync(join(root, name, "vite"), { recursive: true });
+      const at = (Date.now() - ageMs) / 1000;
+      utimesSync(join(root, name), at, at);
+    };
+    make("111-4190-deadold", 10 * 60_000); // supervisor dead, old: pruned
+    make("111-4191-deadnew", 10_000); // supervisor dead, but its host may still be exiting: kept
+    make("222-4192-liveold", 10 * 60_000); // supervisor alive: kept
+    make(`${process.pid}-4193-mine`, 10 * 60_000); // this Pi's own: kept
+    make("notes", 10 * 60_000); // not a state dir: kept
+    pruneDocumentHostStateDirs(root, { isPidAlive: (pid) => pid === 222 });
+    expect(readdirSync(root).sort()).toEqual([`${process.pid}-4193-mine`, "111-4191-deadnew", "222-4192-liveold", "notes"].sort());
+    expect(() => pruneDocumentHostStateDirs(join(dir, "missing"))).not.toThrow();
+  });
+
+  it.skipIf(process.getuid?.() === 0)("discards the host's output instead of failing when the log cannot be opened", () => {
+    const bridge = join(dir, "readonly-bridge");
+    mkdirSync(bridge);
+    chmodSync(bridge, 0o500);
+    try {
+      const output = documentHostStdio(join(bridge, "document-host.log"));
+      expect(output).toMatchObject({ stdio: "ignore", error: expect.stringContaining("EACCES") });
+      expect(() => output.close()).not.toThrow();
+      expect(existsSync(join(bridge, "document-host.log"))).toBe(false);
+    } finally {
+      chmodSync(bridge, 0o700);
+    }
+  });
+
+  it("appends the host's output to the log when it can", () => {
+    const output = documentHostStdio(join(dir, "logs", "document-host.log"));
+    expect(output.stdio).toEqual(["ignore", expect.any(Number), expect.any(Number)]);
+    output.close();
+    expect(existsSync(join(dir, "logs", "document-host.log"))).toBe(true);
   });
 
   it("vite and SvelteKit put their cache and output under PI_NOTES_HOST_STATE_DIR", () => {

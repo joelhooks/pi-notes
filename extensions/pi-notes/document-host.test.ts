@@ -1,10 +1,6 @@
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentHost, waitUntilReachable, type HostChild } from "./document-host";
-import { createSpawnLock } from "./spawn-lock";
 
 /** A fake clock: `sleep` advances time instead of waiting. */
 const fakeClock = () => {
@@ -283,202 +279,105 @@ describe("createDocumentHost", () => {
   });
 });
 
-describe("createDocumentHost across Pis in one cwd", () => {
-  /** Two lifecycles (two Pis) sharing a lock file and the loopback "network". */
-  const twoPis = (dir: string) => {
-    const spawned: number[] = [];
-    const answering = new Set<number>();
-    const pi = () =>
-      createDocumentHost({
-        port: 4188,
-        isReachable: async (port) => answering.has(port),
-        findFreePort: async (start) => start + 1,
-        spawnHost: (port) => {
-          spawned.push(port);
-          // vite takes a moment to answer.
-          setTimeout(() => answering.add(port), 30);
-          return fakeChild();
-        },
-        lock: createSpawnLock(join(dir, "document-host.lock")),
-        wait: { timeoutMs: 2_000, intervalMs: 5 },
-      });
-    return { a: pi(), b: pi(), spawned, answering };
-  };
+describe("createDocumentHost reuse and shutdown edges", () => {
+  afterEach(() => vi.restoreAllMocks());
 
-  it("spawns once when two Pis ensure at the same time; the other reuses that host", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "pi-notes-race-"));
-    try {
-      const { a, b, spawned } = twoPis(dir);
-      const results = await Promise.all([a.ensure(), b.ensure()]);
-      expect(spawned).toEqual([4189]);
-      expect(results.map((r) => r.state).sort()).toEqual(["ready", "reused"]);
-      expect(results.every((r) => r.port === 4189)).toBe(true);
-      // The holder released the lock once its host answered.
-      expect(createSpawnLock(join(dir, "document-host.lock")).acquire()).toEqual({ status: "acquired" });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("the waiter still finds the peer's host when the peer releases the lock right after a missed probe", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "pi-notes-race-"));
-    try {
-      const peerLock = createSpawnLock(join(dir, "document-host.lock"));
-      peerLock.acquire();
-      peerLock.setPort(4250);
-      const answering = new Set<number>();
-      const spawned: number[] = [];
-      const host = createDocumentHost({
-        port: 4188,
-        isReachable: async (port) => {
-          if (port === 4250 && !answering.has(4250)) {
-            // This probe misses; the peer's host comes up and the peer releases right after.
-            answering.add(4250);
-            peerLock.release();
-            return false;
-          }
-          return answering.has(port);
-        },
-        findFreePort: async (start) => start,
-        spawnHost: (port) => (spawned.push(port), fakeChild()),
-        lock: createSpawnLock(join(dir, "document-host.lock")),
-        wait: { timeoutMs: 1_000, intervalMs: 5 },
-      });
-      expect(await host.ensure()).toMatchObject({ spawned: false, state: "reused", port: 4250 });
-      expect(spawned).toEqual([]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("the waiter reports another Pi's host as starting when it misses the bound, then picks it up", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "pi-notes-race-"));
-    try {
-      const peerLock = createSpawnLock(join(dir, "document-host.lock"));
-      peerLock.acquire();
-      peerLock.setPort(4250);
-      const answering = new Set<number>();
-      const spawned: number[] = [];
-      const host = createDocumentHost({
-        port: 4188,
-        isReachable: async (port) => answering.has(port),
-        findFreePort: async (start) => start,
-        spawnHost: (port) => (spawned.push(port), fakeChild()),
-        lock: createSpawnLock(join(dir, "document-host.lock")),
-        wait: { timeoutMs: 50, intervalMs: 5 },
-      });
-      expect(await host.ensure()).toMatchObject({ spawned: false, state: "starting", port: 4250, detail: expect.stringContaining(`another Pi (pid ${process.pid})`) });
-      expect(spawned).toEqual([]);
-      answering.add(4250);
-      expect(await host.refresh()).toBe("reused");
-      expect(host.port).toBe(4250);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("createDocumentHost lock, reuse and shutdown edges", () => {
-  it.skipIf(process.getuid?.() === 0)("spawns without the lock, and says so, when the lock dir is unwritable", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "pi-notes-lockerr-"));
-    const bridge = join(dir, "notes-bridge");
-    mkdirSync(bridge);
-    chmodSync(bridge, 0o500);
-    try {
-      const spawned: number[] = [];
-      const lockErrors: string[] = [];
-      let up = false;
-      const host = createDocumentHost({
-        port: 4188,
-        isReachable: async () => up,
-        findFreePort: async (start) => start,
-        spawnHost: (port) => (spawned.push(port), (up = true), fakeChild()),
-        lock: createSpawnLock(join(bridge, "document-host.lock")),
-        onLockError: (error) => lockErrors.push(error),
-        // A wait on a holder that does not exist would take the whole bound.
-        wait: { timeoutMs: 5_000, intervalMs: 5 },
-      });
-      const started = Date.now();
-      const result = await host.ensure();
-      expect(Date.now() - started).toBeLessThan(1_000);
-      expect(result).toMatchObject({ spawned: true, state: "ready", lockError: expect.stringContaining("EACCES") });
-      expect(spawned).toEqual([4188]);
-      expect(lockErrors).toHaveLength(1);
-    } finally {
-      chmodSync(bridge, 0o700);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  /** This Pi reused another Pi's host on 4202 (recorded as pid 4242); that host then hangs. */
-  const reusedThenHung = (isHostProcess: boolean) => {
+  it("never signals a reused host that stopped answering; spawns its own on a free port", async () => {
     const clock = fakeClock();
     const answering = new Set([4202]);
+    // The hung host still holds its port.
+    const held = new Set([4202]);
     const spawned: number[] = [];
-    const killed: [number, string][] = [];
+    const killHost = vi.fn();
+    const processKill = vi.spyOn(process, "kill");
+    const host = createDocumentHost({
+      port: 4188,
+      isReachable: async (port) => answering.has(port),
+      findFreePort: async (start) => {
+        let port = start;
+        while (held.has(port)) port += 1;
+        return port;
+      },
+      spawnHost: (port) => (spawned.push(port), answering.add(port), held.add(port), fakeChild()),
+      knownPort: () => 4202,
+      killHost,
+      wait: { ...clock, timeoutMs: 20_000, intervalMs: 250 },
+    });
+    expect(await host.ensure()).toMatchObject({ state: "reused", port: 4202 });
+    answering.delete(4202);
+    const result = await host.ensure();
+    expect(result).toMatchObject({ spawned: true, state: "ready", port: 4203 });
+    expect(result.restarted).toBeUndefined();
+    expect(spawned).toEqual([4203]);
+    expect(killHost).not.toHaveBeenCalled();
+    expect(processKill).not.toHaveBeenCalled();
+  });
+
+  it("kills its own hung child even when another Pi's host answers, and reuses that host instead of calling it ready", async () => {
+    const clock = fakeClock();
+    const answering = new Set<number>();
+    const kills: string[] = [];
     const host = createDocumentHost({
       port: 4188,
       isReachable: async (port) => answering.has(port),
       findFreePort: async (start) => start,
-      spawnHost: (port) => (spawned.push(port), answering.add(port), fakeChild()),
-      knownPort: () => 4202,
-      recordedHost: () => ({ pid: 4242, port: 4202 }),
-      isHostProcess: (pid) => pid === 4242 && isHostProcess,
-      killPid: (pid, signal) => killed.push([pid, signal]),
+      spawnHost: (port) => (answering.add(port), fakeChild()),
+      // Another Pi's host for this cwd, recorded once it starts.
+      knownPort: () => (answering.has(4202) ? 4202 : undefined),
+      killHost: (_child, signal) => kills.push(signal),
       wait: { ...clock, timeoutMs: 20_000, intervalMs: 250 },
       recheckMs: 3_000,
     });
-    return { host, answering, spawned, killed };
-  };
-
-  it("kills a reused host that hung, then spawns its replacement", async () => {
-    const { host, answering, spawned, killed } = reusedThenHung(true);
-    expect(await host.ensure()).toMatchObject({ state: "reused", port: 4202 });
-    answering.delete(4202);
+    expect(await host.ensure()).toMatchObject({ spawned: true, state: "ready", port: 4188 });
+    // Our child hangs (alive, not answering); another Pi's host comes up on 4202.
+    answering.delete(4188);
+    answering.add(4202);
     const result = await host.ensure();
-    expect(killed).toEqual([[4242, "SIGKILL"]]);
-    // One host again: the replacement takes the killed host's port.
-    expect(spawned).toEqual([4202]);
-    expect(result).toMatchObject({ spawned: true, state: "ready", port: 4202, restarted: true });
+    expect(kills).toEqual(["SIGKILL"]);
+    expect(result).toMatchObject({ spawned: false, state: "reused", port: 4202, restarted: true });
   });
 
-  it("leaves a recorded pid alone when it is no longer a Document Host process", async () => {
-    const { host, answering, spawned, killed } = reusedThenHung(false);
-    await host.ensure();
-    answering.delete(4202);
-    const result = await host.ensure();
-    expect(result).toMatchObject({ spawned: true, state: "ready" });
-    expect(result.restarted).toBeUndefined();
-    expect(killed).toEqual([]);
-    expect(spawned).toEqual([4202]);
+  it("stop() during findFreePort cancels the ensure: nothing is spawned", async () => {
+    let release!: (port: number) => void;
+    let entered!: () => void;
+    const inFindFreePort = new Promise<void>((resolve) => (entered = resolve));
+    const spawned: number[] = [];
+    const host = createDocumentHost({
+      port: 4188,
+      isReachable: async () => false,
+      findFreePort: () => (entered(), new Promise<number>((resolve) => (release = resolve))),
+      spawnHost: (port) => (spawned.push(port), fakeChild()),
+      wait: { timeoutMs: 1_000, intervalMs: 5 },
+    });
+    const ensuring = host.ensure();
+    await inFindFreePort;
+    host.stop();
+    release(4188);
+    expect(await ensuring).toMatchObject({ spawned: false, state: "not-started", detail: "stopped" });
+    expect(spawned).toEqual([]);
+    expect(host.state).toBe("not-started");
   });
 
-  it("stop() during findFreePort cancels the ensure: nothing is spawned and the lock is free", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "pi-notes-stop-"));
-    try {
-      let release!: (port: number) => void;
-      let entered!: () => void;
-      const inFindFreePort = new Promise<void>((resolve) => (entered = resolve));
-      const spawned: number[] = [];
-      const host = createDocumentHost({
-        port: 4188,
-        isReachable: async () => false,
-        findFreePort: () => (entered(), new Promise<number>((resolve) => (release = resolve))),
-        spawnHost: (port) => (spawned.push(port), fakeChild()),
-        lock: createSpawnLock(join(dir, "document-host.lock")),
-        wait: { timeoutMs: 1_000, intervalMs: 5 },
-      });
-      const ensuring = host.ensure();
-      await inFindFreePort;
-      host.stop();
-      release(4188);
-      expect(await ensuring).toMatchObject({ spawned: false, state: "not-started", detail: "stopped" });
-      expect(spawned).toEqual([]);
-      expect(host.state).toBe("not-started");
-      expect(createSpawnLock(join(dir, "document-host.lock")).acquire()).toEqual({ status: "acquired" });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  it("a refresh whose probe resolves after stop() does not publish over not-started", async () => {
+    const clock = fakeClock();
+    let answer: ((value: boolean) => void) | undefined;
+    let up = false;
+    const host = createDocumentHost({
+      port: 4188,
+      // Once armed, the next probe hangs until the test answers it.
+      isReachable: () => (answer ? new Promise<boolean>((resolve) => (answer = resolve)) : Promise.resolve(up)),
+      findFreePort: async (start) => start,
+      spawnHost: () => fakeChild(),
+      killHost: () => undefined,
+      wait: { ...clock, timeoutMs: 1_000, intervalMs: 250 },
+    });
+    expect(await host.ensure()).toMatchObject({ state: "starting" });
+    answer = () => undefined;
+    const refreshing = host.refresh();
+    host.stop();
+    up = true;
+    answer(true);
+    expect(await refreshing).toBe("not-started");
+    expect(host.state).toBe("not-started");
   });
 });
-

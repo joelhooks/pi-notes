@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostChild } from "./document-host";
-import piNotes, { type PiNotesOptions } from "./index";
+import piNotes, { spawnDocumentHost, type PiNotesOptions } from "./index";
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
@@ -244,7 +244,7 @@ describe("pi-notes lazy Document Host", () => {
   });
 
   // Bun's spawn resolves "bun" to itself whatever PATH says, so a fake bun only works under Node (as Pi runs).
-  it.skipIf(Boolean(process.versions.bun))("a real spawn gives the host this cwd's own build-state dir", async () => {
+  it.skipIf(Boolean(process.versions.bun))("a real spawn gives each host its own build-state dir under this cwd", async () => {
     const bin = join(dir, "fake-bin");
     mkdirSync(bin);
     writeFileSync(join(bin, "bun"), "#!/bin/sh\nenv\n");
@@ -255,8 +255,40 @@ describe("pi-notes lazy Document Host", () => {
     await harness.command("notes", "open");
     process.env.PATH = previous.path;
     const log = readFileSync(join(dir, ".pi/notes-bridge/document-host.log"), "utf8");
-    expect(log).toContain(`PI_NOTES_HOST_STATE_DIR=${join(dir, ".pi/notes-bridge/host-state")}`);
+    const stateDir = /^PI_NOTES_HOST_STATE_DIR=(.*)$/m.exec(log)?.[1];
+    expect(stateDir).toMatch(new RegExp(`^${join(dir, ".pi/notes-bridge/host-state")}/${process.pid}-\\d+-[0-9a-f]{8}$`));
+    expect(existsSync(stateDir!)).toBe(true);
     expect(log).toContain(`PI_NOTES_WORKSPACE_ROOT=${dir}`);
+  });
+
+  // Node only, as above: a fake bun stands in for the host.
+  it.skipIf(Boolean(process.versions.bun) || process.getuid?.() === 0)("still spawns, with output discarded and state in the temp dir, when the bridge dir is unwritable", async () => {
+    const bin = join(dir, "fake-bin");
+    mkdirSync(bin);
+    const marker = join(dir, "spawned.env");
+    writeFileSync(join(bin, "bun"), `#!/bin/sh\nenv > ${JSON.stringify(marker)}\necho "to stdout"\n`);
+    chmodSync(join(bin, "bun"), 0o755);
+    const bridge = join(dir, ".pi/notes-bridge");
+    mkdirSync(bridge, { recursive: true });
+    chmodSync(bridge, 0o500);
+    process.env.PATH = `${bin}:${previous.path}`;
+    try {
+      const child = spawnDocumentHost(4999);
+      await new Promise<void>((resolve, reject) => {
+        child.on("exit", () => resolve());
+        child.on("error", reject);
+      });
+      const env = readFileSync(marker, "utf8");
+      expect(env).toMatch(new RegExp(`^PI_NOTES_HOST_STATE_DIR=${join(tmpdir(), "pi-notes-host-state")}/${process.pid}-4999-`, "m"));
+      expect(existsSync(join(bridge, "document-host.log"))).toBe(false);
+      const stateDir = /^PI_NOTES_HOST_STATE_DIR=(.*)$/m.exec(env)![1]!;
+      // Created up front, so vite and SvelteKit can write into it.
+      expect(existsSync(stateDir)).toBe(true);
+      rmSync(stateDir, { recursive: true, force: true });
+    } finally {
+      process.env.PATH = previous.path;
+      chmodSync(bridge, 0o700);
+    }
   });
 });
 
