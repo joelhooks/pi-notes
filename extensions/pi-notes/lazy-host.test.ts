@@ -168,6 +168,12 @@ describe("pi-notes lazy Document Host", () => {
     const key = pathname.split("/")[1]!;
     const refused: [string, Record<string, string>, string?][] = [
       [`${origin}/review-batches`, {}],
+      // The three that worked before: a website's JSON, its plain text (sent without asking first), and a foreign Host.
+      [`${origin}/review-batches`, { origin: "https://example.com" }],
+      [`${origin}/review-batches`, { origin: "https://example.com", "content-type": "text/plain" }],
+      [`${origin}/review-batches`, { host: "evil.example" }],
+      [`${origin}/status`, {}, "GET"],
+      [`${origin}/events`, {}, "GET"],
       [`${origin}/${"0".repeat(key.length)}/review-batches`, {}],
       [`${origin}/${key.slice(1)}/review-batches`, {}],
       [`${origin}//${key}/review-batches`, {}],
@@ -182,6 +188,7 @@ describe("pi-notes lazy Document Host", () => {
       const answer = await ask(url, { method: method ?? "POST", headers, body: batch });
       expect([answer.status, answer.headers["access-control-allow-origin"]], JSON.stringify([url, headers])).toEqual([403, undefined]);
     }
+    expect((await ask(reviewBatchesUrl, { method: "POST", headers: { "content-type": "text/plain" }, body: batch })).status).toBe(415);
     expect(harness.sent).toEqual([]);
     expect(harness.entries.some((entry) => entry.type === "pi-notes-direct-batch-received")).toBe(false);
 

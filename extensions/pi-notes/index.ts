@@ -792,6 +792,11 @@ export default function piNotes(pi: ExtensionAPI, options: PiNotesOptions = {}) 
       }
 
       if (req.method === "POST" && path === "/review-batches") {
+        if (!/^application\/json\s*(;|$)/i.test(req.headers["content-type"] ?? "")) {
+          res.writeHead(415, { "content-type": "application/json", connection: "close" });
+          res.end(JSON.stringify({ ok: false, error: "application/json only" }));
+          return;
+        }
         let body = "";
         req.on("data", (chunk) => (body += String(chunk)));
         req.on("end", () => {
