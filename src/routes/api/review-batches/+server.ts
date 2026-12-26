@@ -62,7 +62,7 @@ export const POST: RequestHandler = async ({ request }) => {
   const bridgeUrl = readSession()?.reviewBatchesUrl;
   if (bridgeUrl) {
     try {
-      appendTrace("document_host.forward.started", { batchId, bridgeUrl });
+      appendTrace("document_host.forward.started", { batchId });
       const bridgeResponse = await fetch(bridgeUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -70,14 +70,14 @@ export const POST: RequestHandler = async ({ request }) => {
       });
       const bridge = await bridgeResponse.json().catch(() => ({}));
       if (!bridgeResponse.ok) {
-        appendTrace("document_host.forward.failed", { batchId, bridgeUrl, status: bridgeResponse.status, bridge });
+        appendTrace("document_host.forward.failed", { batchId, status: bridgeResponse.status, bridge });
         return json({ ok: false, status: "saved_forward_failed", batchId, file, path, savedPath: `.pi/notes-inbox/${file}`, createdAt, bridge });
       }
-      appendTrace("document_host.forward.succeeded", { batchId, bridgeUrl, bridge });
+      appendTrace("document_host.forward.succeeded", { batchId, bridge });
       return json({ ok: true, status: "delivered_to_pi", mode: "sent-to-pi", batchId, file, path, savedPath: `.pi/notes-inbox/${file}`, createdAt, bridge });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      appendTrace("document_host.forward.failed", { batchId, bridgeUrl, error: message });
+      appendTrace("document_host.forward.failed", { batchId, error: message });
       return json({ ok: false, status: "saved_forward_failed", batchId, file, path, savedPath: `.pi/notes-inbox/${file}`, createdAt, error: message });
     }
   }

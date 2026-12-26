@@ -29,7 +29,6 @@ function bridgeReviewBatchesUrls() {
     if (status.reviewBatchesUrl) urls.push(status.reviewBatchesUrl);
     if (status.bridgeUrl) urls.push(`${status.bridgeUrl.replace(/\/$/, "")}/review-batches`);
   }
-  urls.push("http://127.0.0.1:4290/review-batches");
   return [...new Set(urls)];
 }
 function loadRun(runId: string) {

@@ -2,6 +2,7 @@ import type { RequestHandler } from "@sveltejs/kit";
 import { existsSync, readFileSync, watch } from "node:fs";
 import { join } from "node:path";
 import { isBrainPage } from "$lib/brain-page";
+import { readPublicBridgeFile } from "$lib/server/bridge-files";
 import { workspaceRoot } from "$lib/server/brain-pipeline";
 
 function sse(event: string, data: unknown) {
@@ -17,8 +18,8 @@ export const GET: RequestHandler = () => {
   const bridgeEventsPath = join(bridgeDir, "events.jsonl");
   const supportEventsPath = join(root, ".brain", "data", "support-review-events.jsonl");
 
-  const readJson = (path: string) => {
-    try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; }
+  const readBridge = () => {
+    try { return readPublicBridgeFile(bridgeStatusPath) ?? null; } catch { return null; }
   };
 
   const readLastLineJson = (path: string) => {
@@ -47,9 +48,9 @@ export const GET: RequestHandler = () => {
         }
       };
 
-      send("ready", { path: ".brain", bridge: readJson(bridgeStatusPath), ts: Date.now() });
+      send("ready", { path: ".brain", bridge: readBridge(), ts: Date.now() });
 
-      const heartbeat = setInterval(() => send("ping", { bridge: readJson(bridgeStatusPath), ts: Date.now() }), 15_000);
+      const heartbeat = setInterval(() => send("ping", { bridge: readBridge(), ts: Date.now() }), 15_000);
 
       const brainWatcher = existsSync(brainDir)
         ? watch(brainDir, { recursive: true }, (_event, filename) => {
@@ -66,7 +67,7 @@ export const GET: RequestHandler = () => {
         ? watch(bridgeDir, (_event, filename) => {
             if (!filename) return;
             const file = String(filename);
-            if (file === "status.json") send("bridge", { status: readJson(bridgeStatusPath), ts: Date.now() });
+            if (file === "status.json") send("bridge", { status: readBridge(), ts: Date.now() });
             if (file === "events.jsonl") send("agent", { event: readLastBridgeEvent(), ts: Date.now() });
           })
         : undefined;
