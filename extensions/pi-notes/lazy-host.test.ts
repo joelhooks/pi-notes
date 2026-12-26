@@ -1,10 +1,12 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
+import { createServer, Server, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostChild } from "./document-host";
-import piNotes, { spawnDocumentHost, type PiNotesOptions } from "./index";
+import piNotes, { bridgeRequestPath, spawnDocumentHost, type PiNotesOptions } from "./index";
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
@@ -15,12 +17,13 @@ function fakePi() {
   const entries: { type: string; data: Record<string, unknown> }[] = [];
   const notes: { message: string; type?: string }[] = [];
   const statuses: (string | undefined)[] = [];
+  const sent: string[] = [];
   const pi = {
     on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
     registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => commands.set(name, command.handler),
     registerTool: () => undefined,
     appendEntry: (type: string, data: Record<string, unknown>) => entries.push({ type, data }),
-    sendUserMessage: () => undefined,
+    sendUserMessage: (text: string) => void sent.push(text),
   };
   const ctx = {
     ui: { notify: (message: string, type?: string) => notes.push({ message, type }), setStatus: (_key: string, text: string | undefined) => statuses.push(text) },
@@ -30,12 +33,28 @@ function fakePi() {
     for (const handler of handlers.get(event) ?? []) await handler({}, ctx);
   };
   const command = (name: string, args: string) => commands.get(name)!(args, ctx);
-  return { pi, emit, command, entries, notes, statuses };
+  return { pi, emit, command, entries, notes, statuses, sent };
 }
 
 type FakeChild = HostChild & EventEmitter & { exitCode: number | null; signalCode: NodeJS.Signals | null };
 // No pid: stop() must never signal a real process group from a test.
 const fakeChild = () => Object.assign(new EventEmitter(), { killed: false, exitCode: null, signalCode: null, kill: () => true }) as unknown as FakeChild;
+
+/** A plain request: fetch would set headers of its own and refuse to change Host. */
+function ask(url: string, { method = "GET", headers = {}, body }: { method?: string; headers?: Record<string, string>; body?: string } = {}) {
+  return new Promise<{ status: number; headers: Record<string, unknown>; body: unknown }>((resolve, reject) => {
+    const { hostname, port, pathname } = new URL(url);
+    // The raw path: URL would tidy up a doubled slash.
+    const path = url.slice(url.indexOf(port) + port.length) || pathname;
+    const req = request({ hostname, port, path, method, headers: { "content-type": "application/json", ...headers }, agent: false }, (res) => {
+      let text = "";
+      res.on("data", (chunk) => (text += String(chunk)));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: text ? JSON.parse(text) : undefined }));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
 
 describe("pi-notes lazy Document Host", () => {
   const previous = { cwd: process.cwd(), home: process.env.HOME, path: process.env.PATH };
@@ -87,15 +106,14 @@ describe("pi-notes lazy Document Host", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("session_start connects the session but spawns no host", async () => {
+  it("session_start opens no bridge and spawns no host", async () => {
     await harness.emit("session_start");
     expect(spawned).toEqual([]);
     expect(existsSync(join(dir, ".pi/notes-bridge/document-host.pid"))).toBe(false);
 
-    const session = bridgeFile("session.json");
-    expect(session).toMatchObject({ connected: true, documentHost: "not-started", route: "/notes" });
-    expect(session.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/notes$/);
-    expect(harness.entries.find((entry) => entry.type === "pi-notes-connected")?.data.documentHost).toBe("not-started");
+    expect(existsSync(join(dir, ".pi/notes-bridge/session.json"))).toBe(false);
+    expect(harness.entries.some((entry) => entry.type === "pi-notes-connected")).toBe(false);
+    if (existsSync(join(dir, ".pi/notes-bridge/events.jsonl"))) expect(readFileSync(join(dir, ".pi/notes-bridge/events.jsonl"), "utf8")).not.toContain("listen.started");
     expect(harness.statuses.at(-1)).toBe("brain (open with /notes open)");
     expect(existsSync(join(dir, ".brain/index.svx"))).toBe(true);
   });
@@ -122,15 +140,13 @@ describe("pi-notes lazy Document Host", () => {
 
   it("status.json, GET /status and /notes status carry the documentHost state", async () => {
     await harness.emit("session_start");
-    const { bridgeUrl } = bridgeFile("session.json");
-    expect(bridgeFile("status.json").documentHost).toBe("not-started");
-    expect(await (await fetch(`${bridgeUrl}/status`)).json()).toMatchObject({ ok: true, documentHost: "not-started" });
     await harness.command("notes", "status");
     expect(harness.notes.at(-1)?.message).toContain("document host not started (/notes open)");
 
     await harness.command("notes", "open");
+    const { bridgeUrl } = bridgeFile("session.json");
     expect(bridgeFile("status.json").documentHost).toBe("ready");
-    expect(await (await fetch(`${bridgeUrl}/status`)).json()).toMatchObject({ documentHost: "ready" });
+    expect(await ask(`${bridgeUrl}/status`)).toMatchObject({ status: 200, body: { documentHost: "ready" } });
     await harness.command("notes", "status");
     expect(harness.notes.at(-1)?.message).toMatch(/http:\/\/127\.0\.0\.1:\d+\/notes \(ready\)/);
 
@@ -140,7 +156,95 @@ describe("pi-notes lazy Document Host", () => {
     expect(harness.notes.at(-1)?.message).toContain("document host exited (signal SIGKILL)");
     expect(bridgeFile("status.json")).toMatchObject({ documentHost: "exited", documentHostDetail: "signal SIGKILL" });
     expect(bridgeFile("session.json").documentHost).toBe("exited");
-    expect(await (await fetch(`${bridgeUrl}/status`)).json()).toMatchObject({ documentHost: "exited" });
+    expect(await ask(`${bridgeUrl}/status`)).toMatchObject({ status: 200, body: { documentHost: "exited" } });
+  });
+
+  it("types into the agent only for a caller with the key, and says where the text came from", async () => {
+    await harness.emit("session_start");
+    await harness.command("notes", "open");
+    const { reviewBatchesUrl } = bridgeFile("session.json") as { reviewBatchesUrl: string };
+    const batch = JSON.stringify({ product: "p", documentId: "d", comments: [{ id: "c1", comment: "hello" }] });
+    const { origin, pathname } = new URL(reviewBatchesUrl);
+    const key = pathname.split("/")[1]!;
+    const refused: [string, Record<string, string>, string?][] = [
+      [`${origin}/review-batches`, {}],
+      [`${origin}/${"0".repeat(key.length)}/review-batches`, {}],
+      [`${origin}/${key.slice(1)}/review-batches`, {}],
+      [`${origin}//${key}/review-batches`, {}],
+      [reviewBatchesUrl, { origin: "https://example.com" }],
+      [reviewBatchesUrl, { origin: "null" }],
+      [reviewBatchesUrl, { origin }],
+      [reviewBatchesUrl, { "sec-fetch-site": "cross-site" }],
+      [reviewBatchesUrl, { host: "evil.example:4688" }],
+      [reviewBatchesUrl, { origin: "https://example.com", "access-control-request-method": "POST" }, "OPTIONS"],
+    ];
+    for (const [url, headers, method] of refused) {
+      const answer = await ask(url, { method: method ?? "POST", headers, body: batch });
+      expect([answer.status, answer.headers["access-control-allow-origin"]], JSON.stringify([url, headers])).toEqual([403, undefined]);
+    }
+    expect(harness.sent).toEqual([]);
+    expect(harness.entries.some((entry) => entry.type === "pi-notes-direct-batch-received")).toBe(false);
+
+    expect(await ask(reviewBatchesUrl, { method: "POST", body: batch })).toMatchObject({ status: 200, body: { ok: true } });
+    expect(harness.sent).toHaveLength(1);
+    expect(harness.sent[0]).toContain("not from your user's keyboard");
+    expect(harness.sent[0]).toContain("hello");
+  });
+
+  it("keeps the key in owner-only files, also over files that were readable before", async () => {
+    const files = ["session.json", "status.json"].map((name) => join(dir, ".pi/notes-bridge", name));
+    mkdirSync(join(dir, ".pi/notes-bridge"), { recursive: true });
+    for (const file of files) writeFileSync(file, "{}", { mode: 0o644 });
+    await harness.emit("session_start");
+    await harness.command("notes", "open");
+    const key = new URL(bridgeFile("session.json").reviewBatchesUrl).pathname.split("/")[1]!;
+    expect(key).toMatch(/^[0-9a-f]{48}$/);
+    for (const file of files) expect([file, statSync(file).mode & 0o777]).toEqual([file, 0o600]);
+    await harness.command("notes", "status");
+    await harness.command("notes", "watch");
+    expect(JSON.stringify([harness.entries, harness.notes, harness.statuses])).not.toContain(key);
+    expect(readFileSync(join(dir, ".pi/notes-bridge/events.jsonl"), "utf8")).not.toContain(key);
+  });
+
+  it("moves on when another program takes the port between the probe and listening", async () => {
+    const taken: Server[] = [];
+    // The probe binds the port and lets it go again; whoever binds next stands for the other Pi.
+    const listen = Server.prototype.listen;
+    let calls = 0;
+    Server.prototype.listen = function (this: Server, ...args: unknown[]) {
+      calls += 1;
+      if (calls === 2 && typeof args[0] === "number") {
+        const other = createServer();
+        taken.push(other);
+        listen.call(other, args[0] as never, "127.0.0.1" as never);
+      }
+      return listen.apply(this, args as never);
+    } as typeof listen;
+    try {
+      await harness.command("notes", "open");
+    } finally {
+      Server.prototype.listen = listen;
+    }
+    expect(taken).toHaveLength(1);
+    const { bridgeUrl } = bridgeFile("session.json");
+    expect(Number(new URL(bridgeUrl).port)).not.toBe((taken[0]!.address() as AddressInfo).port);
+    expect((await ask(`${bridgeUrl}/status`)).status).toBe(200);
+    expect(bridgeFile("status.json").bridgeUrl).toBe(bridgeUrl);
+    await new Promise((done) => taken[0]!.close(done));
+  });
+
+  it("/notes unwatch closes the bridge", async () => {
+    await harness.command("notes", "open");
+    const { bridgeUrl } = bridgeFile("session.json");
+    expect((await ask(`${bridgeUrl}/status`)).status).toBe(200);
+    await harness.command("notes", "unwatch");
+    await expect(ask(`${bridgeUrl}/status`)).rejects.toThrow(/ECONNREFUSED/);
+  });
+
+  it("finds the path only behind the right key", () => {
+    const path = (url: string | undefined, headers = {}) => bridgeRequestPath(url, { host: "127.0.0.1:4688", ...headers }, 4688, "abc");
+    expect([path("/abc/status"), path("/abc"), path("/abd/status"), path("/ab"), path("/"), path(undefined), path("/abc/status", { host: undefined }), path("/ébc/status")]).toEqual(
+      ["/status", "", undefined, undefined, undefined, undefined, undefined, undefined]);
   });
 
   it("warns still starting when the host misses the bound, then status picks it up once it answers", async () => {
